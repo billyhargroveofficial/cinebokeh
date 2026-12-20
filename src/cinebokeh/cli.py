@@ -738,6 +738,209 @@ def cmd_cinema(args: argparse.Namespace) -> None:
     )
 
 
+def cmd_cinema_batch_edl(args: argparse.Namespace) -> None:
+    """Persistent-model Cinema Batch Renderer for DaVinci Resolve EDL JSON.
+    Loads DepthPro2-B, MatAnyone-E, CUDA Bokeh, Temporal Denoiser & Cinema Grade ONCE,
+    locks a single SceneCalibration across all jump cuts, resets temporal/matte state cleanly
+    per segment, and writes atomic 4K 10-bit ProRes 422 HQ (nclc 1-13-1) clips with --resume.
+    """
+    import os
+
+    plan = json.loads(Path(args.edl_json).read_text(encoding="utf-8"))
+    segs = plan.get("segments", plan)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    meta = probe_video(args.input)
+    W, H = meta.width, meta.height
+    fps = float(plan.get("fps", meta.fps))
+    n_u16 = frame_byte_size_yuv422p10le(W, H) // 2
+
+    engine = CineBokehEngine(W, H)
+    denoiser = TemporalDenoiserGPU(engine.compiler, W, H) if not args.no_denoise else None
+    grade = CinemaGradeGPU(engine.compiler, W, H)
+    optics = FilmOpticsGPU(engine.compiler, W, H)
+    bokeh_preset = _apply_preset_overrides(get_preset(args.preset), args).with_overrides(grain_amount=0.0)
+    look = get_cinema_look(args.look)
+    lut_gpu = CubeLUT3DGPU(engine.compiler, args.lut, W, H) if args.lut else None
+
+    depth_model = DepthPro2Streamer(
+        preset=args.depth_model, f_px_ref=args.f_px_ref, infer_size=(720, 1280), window=args.depth_window, device=engine.device
+    )
+    matte_h = args.matte_height
+    matte_w = int(round(matte_h * W / H))
+    matte_model = MatAnyoneEStreamer(device=engine.device, max_internal_size=-1)
+
+    host_in = torch.empty((n_u16,), dtype=torch.uint16, pin_memory=True)
+    host_out = torch.empty((n_u16,), dtype=torch.uint16, pin_memory=True)
+    gpu_in = torch.empty((n_u16,), dtype=torch.uint16, device=engine.device)
+    gpu_out = torch.empty((n_u16,), dtype=torch.uint16, device=engine.device)
+
+    cal_file = out_dir / "scene_calibration.json"
+    cal: SceneCalibration | None = None
+    if args.calibration:
+        cal = SceneCalibration.from_json(args.calibration)
+    elif cal_file.exists():
+        cal = SceneCalibration.from_json(cal_file)
+        print(f"[cinema-batch] Loaded locked calibration from {cal_file}", flush=True)
+
+    total_plan_frames = sum(int(s.get("duration_frames") or round((float(s["end_s"]) - float(s["start_s"])) * fps)) for s in segs)
+    done_frames_total = 0
+    rendered_frames_session = 0
+    t_batch_start = time.perf_counter()
+    torch.cuda.reset_peak_memory_stats(engine.device)
+
+    for seg_idx, seg in enumerate(segs, 1):
+        sid = int(seg.get("id", seg_idx))
+        if "src_start_frame" in seg:
+            start_s = float(seg["src_start_frame"]) / fps
+        elif "cam_start_compensated" in seg:
+            start_s = float(seg["cam_start_compensated"])
+        else:
+            start_s = float(seg["start_s"])
+
+        if "duration_frames" in seg:
+            n_frames = int(seg["duration_frames"])
+        else:
+            end_s = float(seg.get("cam_end_compensated", seg["end_s"]))
+            n_frames = int(round((end_s - start_s) * fps))
+
+        out_mov = out_dir / f"seg_{sid:03d}.mov"
+        tmp_mov = out_dir / f"seg_{sid:03d}.tmp.mov"
+
+        if args.resume and out_mov.exists() and out_mov.stat().st_size > 200_000:
+            done_frames_total += n_frames
+            print(f"[cinema-batch {seg_idx}/{len(segs)}] SKIP existing {out_mov.name} ({n_frames}f)", flush=True)
+            continue
+
+        if tmp_mov.exists():
+            tmp_mov.unlink()
+
+        tc = offset_timecode(meta.timecode, start_s, int(round(fps)))
+        if denoiser is not None:
+            denoiser.reset()
+        slot_queue: list[tuple[int, int]] = []
+        cached_inv_depth = None
+        frames_read = 0
+        frames_written = 0
+        t_seg = time.perf_counter()
+
+        def _emit(fidx: int, lin_clean: torch.Tensor, wrt: ProRes422HQWriter) -> None:
+            nonlocal cal, cached_inv_depth, frames_written
+            srgb_matte = engine.make_srgb_preview_chw(lin_clean, matte_w, matte_h, exposure_scale=args.exposure_proxy)
+
+            need_depth = (not args.static_bg_depth) or (fidx == 0)
+            if need_depth:
+                srgb_720 = engine.make_srgb_preview_chw(lin_clean, 1280, 720, exposure_scale=args.exposure_proxy)
+                inv_depth_m, depth_m = depth_model.step_rgb01(srgb_720)
+                if args.static_bg_depth:
+                    cached_inv_depth = inv_depth_m.clone()
+            else:
+                inv_depth_m = cached_inv_depth
+
+            if fidx == 0:
+                m0 = seed_m0_from_depth(depth_m, (matte_h, matte_w), z_far_m=args.fg_z_far, auto_valley=args.auto_valley)
+                alpha = matte_model.seed_first_frame(srgb_matte, m0, n_warmup=10)
+                if cal is None:
+                    cal = analyze_linear_frame_calibration(
+                        lin_clean, alpha, target_skin_p75_ev=args.target_skin_ev, target_bg_drop_ev=args.bg_flag_ev
+                    )
+                    cal.to_json(cal_file)
+                    print(f"[cinema-batch] Locked SceneCalibration -> {cal_file}: {cal}", flush=True)
+            else:
+                alpha = matte_model.step(srgb_matte)
+
+            alpha_4k = torch.nn.functional.interpolate(
+                alpha[None, None].float(), size=(H, W), mode="bilinear", align_corners=False
+            )[0, 0].contiguous()
+
+            lin_cal = grade.apply_pre_exposure_wb(lin_clean, alpha_4k, look, cal)
+            lin_bk = engine.process_linear_frame(lin_cal, inv_depth_m, alpha, bokeh_preset, frame_index=fidx)
+            lin_silk = grade.apply_base_detail_silk(lin_bk, look)
+            lin_opt = optics.apply_bloom_halation_mtf(lin_silk, look)
+            if lut_gpu is not None:
+                disp = lut_gpu.apply(lin_opt, shaper=args.lut_shaper, out_gamma_adjust=2.4 / 2.2)
+            else:
+                disp = grade.apply_look_and_drt(lin_opt, look, cal, output_mode=0)
+            disp = optics.apply_silver_halide_grain(disp, look, frame_index=fidx)
+
+            y_o, u_o, v_o = split_yuv422p10le_gpu(gpu_out, W, H)
+            grade.encode_display_rec709_to_yuv422p10(disp, y_o, u_o, v_o)
+            host_out.copy_(gpu_out, non_blocking=False)
+            wrt.write(host_out)
+            frames_written += 1
+
+        with (
+            YUV422P10Reader(args.input, W, H, fps=fps, start_sec=start_s, num_frames=n_frames) as rdr,
+            ProRes422HQWriter(
+                tmp_mov, W, H, fps=fps, timecode=tc, encoder=args.encoder, color_mode="srgb"
+            ) as wrt,
+        ):
+            if denoiser is None:
+                while rdr.read_into(host_in):
+                    gpu_in.copy_(host_in, non_blocking=True)
+                    y_i, u_i, v_i = split_yuv422p10le_gpu(gpu_in, W, H)
+                    lin = engine.decode_yuv422p10_to_linear(y_i, u_i, v_i)
+                    _emit(frames_read, lin, wrt)
+                    frames_read += 1
+            else:
+                while rdr.read_into(host_in):
+                    gpu_in.copy_(host_in, non_blocking=True)
+                    y_i, u_i, v_i = split_yuv422p10le_gpu(gpu_in, W, H)
+                    lin = engine.decode_yuv422p10_to_linear(y_i, u_i, v_i)
+                    slot = denoiser.push_frame(lin)
+                    slot_queue.append((frames_read, slot))
+                    frames_read += 1
+
+                    if len(slot_queue) >= 3 and frames_written < frames_read - 2:
+                        target_pos = next(i for i, (fi, _) in enumerate(slot_queue) if fi == frames_written)
+                        ref_fidx, ref_slot = slot_queue[target_pos]
+                        nbrs = [s for i, (_, s) in enumerate(slot_queue) if i != target_pos]
+                        lin_clean = denoiser.denoise_slot(
+                            ref_slot,
+                            nbrs,
+                            h_y=look.denoise_luma,
+                            h_c=look.denoise_chroma,
+                            motion_thresh=look.denoise_motion_thresh,
+                        )
+                        _emit(ref_fidx, lin_clean, wrt)
+                        if len(slot_queue) == 5:
+                            slot_queue.pop(0)
+
+                while frames_written < frames_read:
+                    target_pos = next(i for i, (fi, _) in enumerate(slot_queue) if fi == frames_written)
+                    ref_fidx, ref_slot = slot_queue[target_pos]
+                    nbrs = [s for i, (_, s) in enumerate(slot_queue) if i != target_pos]
+                    lin_clean = denoiser.denoise_slot(
+                        ref_slot,
+                        nbrs,
+                        h_y=look.denoise_luma,
+                        h_c=look.denoise_chroma,
+                        motion_thresh=look.denoise_motion_thresh,
+                    )
+                    _emit(ref_fidx, lin_clean, wrt)
+
+        assert frames_written == n_frames, f"Frame mismatch on seg {sid}: wrote {frames_written} vs expected {n_frames}"
+        os.replace(tmp_mov, out_mov)
+        done_frames_total += frames_written
+        rendered_frames_session += frames_written
+        seg_dt = max(time.perf_counter() - t_seg, 1e-6)
+        tot_dt = max(time.perf_counter() - t_batch_start, 1e-6)
+        sess_fps = rendered_frames_session / tot_dt
+        rem_min = ((total_plan_frames - done_frames_total) / max(sess_fps, 0.1)) / 60.0
+        peak_gb = torch.cuda.max_memory_allocated(engine.device) / (1024**3)
+        print(
+            f"[cinema-batch {seg_idx:02d}/{len(segs)}] {out_mov.name}: {frames_written}f in {seg_dt:.1f}s "
+            f"({frames_written/seg_dt:.2f} fps) | total {done_frames_total}/{total_plan_frames}f "
+            f"({100.0*done_frames_total/total_plan_frames:.1f}%) | avg {sess_fps:.2f} fps | "
+            f"ETA {rem_min:.1f}m | VRAM {peak_gb:.2f} GiB",
+            flush=True,
+        )
+
+    tot_s = time.perf_counter() - t_batch_start
+    print(f"[cinema-batch] ALL {len(segs)} SEGMENTS COMPLETE ({done_frames_total} frames) in {tot_s/60.0:.1f} min -> {out_dir}", flush=True)
+
+
 def _add_optical_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--preset", default="modern_red", choices=list(PRESETS.keys()))
     p.add_argument("--depth-model", default="depthpro2-b", choices=["depthpro2-s", "depthpro2-b", "depthpro2-l"])
@@ -839,6 +1042,23 @@ def main() -> None:
     p_cin.add_argument("--preview-mp4", default=None)
     _add_optical_args(p_cin)
     p_cin.set_defaults(func=cmd_cinema)
+
+    p_cb = sub.add_parser("cinema-batch-edl", help="Persistent-model 4K Cinema ProRes HQ batch renderer for all EDL segments")
+    p_cb.add_argument("input")
+    p_cb.add_argument("edl_json")
+    p_cb.add_argument("--out-dir", required=True)
+    p_cb.add_argument("--look", default="flagship_botanical_9b", choices=list(CINEMA_LOOKS.keys()))
+    p_cb.add_argument("--lut", default=None)
+    p_cb.add_argument("--lut-shaper", default="cineon", choices=["identity", "cineon", "applelog", "acescct"])
+    p_cb.add_argument("--calibration", default=None)
+    p_cb.add_argument("--target-skin-ev", type=float, default=0.84)
+    p_cb.add_argument("--bg-flag-ev", type=float, default=-0.35)
+    p_cb.add_argument("--no-denoise", action="store_true")
+    p_cb.add_argument("--static-bg-depth", action="store_true")
+    p_cb.add_argument("--resume", action="store_true")
+    p_cb.add_argument("--encoder", default="prores_aw", choices=["prores_aw", "prores_ks"])
+    _add_optical_args(p_cb)
+    p_cb.set_defaults(func=cmd_cinema_batch_edl)
 
     args = ap.parse_args()
     args.func(args)
