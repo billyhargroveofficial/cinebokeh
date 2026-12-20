@@ -582,7 +582,14 @@ class CubeLUT3DGPU:
         rows: list[list[float]] = []
         for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
             line = raw.strip()
-            if not line or line.startswith("#") or line.startswith("TITLE") or line.startswith("DOMAIN_"):
+            if (
+                not line
+                or line.startswith("#")
+                or line.startswith("TITLE")
+                or line.startswith("DOMAIN_")
+                or line.startswith("LUT_3D_INPUT_RANGE")
+                or line.startswith("LUT_1D_")
+            ):
                 continue
             if line.startswith("LUT_3D_SIZE"):
                 size = int(line.split()[1])
