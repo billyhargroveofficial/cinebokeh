@@ -233,6 +233,10 @@ class ProRes422HQWriter:
             "-metadata",
             "com.apple.quicktime.software=cinebokeh",
         ]
+        if color_mode == "srgb":
+            # ProRes bitstream frame headers only accept bt709/unknown/pq/hlg (not 13);
+            # keep valid bt709 in ProRes frame header while container colr atom carries nclc 1-13-1!
+            cmd += ["-bsf:v", "prores_metadata=color_primaries=bt709:color_trc=bt709:colorspace=bt709"]
         if timecode:
             cmd += ["-timecode", timecode]
         cmd.append(str(self.out_path))
