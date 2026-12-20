@@ -133,9 +133,14 @@ extern "C" __global__ void k_cinema_pre_exposure_wb(
         if (w_fg < 0.999f) {
             float3 bg_c = mul3(c_grade.bg_wb, rgb);
             float bg_g = c_grade.exposure_gain * c_grade.bg_exposure_gain;
-            bg_c.x = bg_c.x * bg_g + c_grade.shadow_lift;
-            bg_c.y = bg_c.y * bg_g + c_grade.shadow_lift;
-            bg_c.z = bg_c.z * bg_g + c_grade.shadow_lift;
+            // Highlight-safe BG gel: smoothly fade BG tint toward neutral D65 above +0.8 EV
+            // so bright white curtains & daylight windows stay crisp pure white, never turquoise!
+            float y_bg_ev = log2f(fmaxf(lum_applewg(rgb) * bg_g, 1e-5f) / 0.18f);
+            float w_gel = 1.0f / (1.0f + expf(2.2f * (y_bg_ev - 0.85f)));
+            float3 bg_neutral = make_float3(rgb.x * bg_g, rgb.y * bg_g, rgb.z * bg_g);
+            bg_c.x = bg_neutral.x + w_gel * (bg_c.x * bg_g - bg_neutral.x) + c_grade.shadow_lift;
+            bg_c.y = bg_neutral.y + w_gel * (bg_c.y * bg_g - bg_neutral.y) + c_grade.shadow_lift;
+            bg_c.z = bg_neutral.z + w_gel * (bg_c.z * bg_g - bg_neutral.z) + c_grade.shadow_lift;
             out_c.x = w_fg * fg_c.x + (1.0f - w_fg) * bg_c.x;
             out_c.y = w_fg * fg_c.y + (1.0f - w_fg) * bg_c.y;
             out_c.z = w_fg * fg_c.z + (1.0f - w_fg) * bg_c.z;
