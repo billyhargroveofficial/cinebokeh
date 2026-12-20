@@ -20,7 +20,7 @@ struct alignas(16) CinemaGradeParams {
     float fg_wb[9];          // Pre-fused AppleWG CAT16 WB 3x3 matrix for foreground
     float bg_wb[9];          // Pre-fused AppleWG CAT16 WB 3x3 matrix for background
     int   enable_dual_bg;
-    float _pad0;
+    float hi_knee_start;     // Linear AppleWG Y threshold for C1 log highlight rolloff (<=0 -> 0.6268 = +1.8 EV)
 
     // Stage B1: C1-Smooth 0.18 Pivot Contrast
     float contrast;          // 1.0 = identity, 1.15..1.35 = cinema punch
@@ -147,21 +147,22 @@ extern "C" __global__ void k_cinema_pre_exposure_wb(
         }
     }
 
-    // C2-smooth algebraic highlight shoulder above +1.8 EV (Y_k = 0.18 * 2^1.8 = 0.6268)
-    // + Mantiuk et al. (2009) Eq. 3 hue-preserving RGB recovery (tames hot cheek/window, untouched on +0.8 EV skin!)
+    // C1-smooth unbounded log-domain highlight rolloff above Y_k + Mantiuk (2009) Eq. 3 RGB chroma recovery
+    // Tames hot lit cheek & window highlights smoothly WITHOUT flat grey ceiling or darkening midtones/shadows!
     if (c_grade.hi_knee_strength > 1e-4f) {
         float Y = lum_applewg(out_c);
-        constexpr float Y_k = 0.62680f; // +1.80 EV above 0.18
+        float Y_k = (c_grade.hi_knee_start > 1e-4f) ? c_grade.hi_knee_start : 0.62680f;
         if (Y > Y_k) {
-            float excess = Y - Y_k;
-            float W_sh = 1.15f / fmaxf(c_grade.hi_knee_strength, 0.05f);
-            float Y_out = Y_k + excess * rsqrtf(1.0f + (excess / W_sh) * (excess / W_sh));
+            float s = log2f(Y / Y_k);
+            float k = c_grade.hi_knee_strength;
+            float s_out = s / (1.0f + k * (s / (s + 1.25f)));
+            float Y_out = Y_k * exp2f(s_out);
             float s_rat = Y_out / fmaxf(Y, 1e-6f);
-            // Mantiuk (2009) Eq. 3 chroma-preserving compression (0 NaN on negative channels, 15x less skin hue drift)
-            float c_comp = fminf(fmaxf(powf(s_rat, 0.8552f), 0.25f), 1.0f);
-            out_c.x = Y_out + (out_c.x - Y) * (s_rat * (0.65f + 0.35f * c_comp));
-            out_c.y = Y_out + (out_c.y - Y) * (s_rat * (0.65f + 0.35f * c_comp));
-            out_c.z = Y_out + (out_c.z - Y) * (s_rat * (0.65f + 0.35f * c_comp));
+            // Mantiuk (2009) Eq. 3 chroma-preserving compression (0 NaN on negative channels, preserves peachy skin pigment!)
+            float c_comp = fminf(fmaxf(powf(s_rat, 0.8552f), 0.35f), 1.0f);
+            out_c.x = Y_out + (out_c.x - Y) * (s_rat * (0.55f + 0.45f * c_comp));
+            out_c.y = Y_out + (out_c.y - Y) * (s_rat * (0.55f + 0.45f * c_comp));
+            out_c.z = Y_out + (out_c.z - Y) * (s_rat * (0.55f + 0.45f * c_comp));
         }
     }
 
