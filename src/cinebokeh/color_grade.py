@@ -130,6 +130,8 @@ class CinemaGradeParamsC(ctypes.Structure):
         ("drt_midgray_out", ctypes.c_float),
         ("display_gamma", ctypes.c_float),
         ("output_mode", ctypes.c_int32),
+        ("_pad_tail0", ctypes.c_float),
+        ("_pad_tail1", ctypes.c_float),
     ]
 
 
@@ -244,6 +246,8 @@ class CinemaLookPreset:
             drt_midgray_out=self.drt_midgray_out,
             display_gamma=self.display_gamma,
             output_mode=output_mode,
+            _pad_tail0=0.0,
+            _pad_tail1=0.0,
         )
 
 
@@ -385,7 +389,7 @@ def analyze_linear_frame_calibration(
     sh_p02_ev = math.log2(max(float(np.percentile(Y_pos, 2.0)), 1e-5) / 0.18)
 
     # Exposure EV to land key-side skin P75 squarely on canonical target (+0.80 EV)
-    exposure_ev = float(np.clip(target_skin_p75_ev - skin_p75_ev, -2.5, 2.5))
+    exposure_ev = float(np.clip(target_skin_p75_ev - skin_p75_ev, -4.0, 4.0))
 
     # Measure background-to-foreground contrast & set gentle virtual studio flag
     fg_bg_delta = bg_med_ev - skin_p75_ev

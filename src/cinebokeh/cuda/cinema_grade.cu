@@ -55,6 +55,8 @@ struct alignas(16) CinemaGradeParams {
     float drt_midgray_out;   // Target display mid-gray linear (0.10..0.18, cinema 10-nit = 0.115)
     float display_gamma;     // 2.2 (Web/YouTube/Telegram) or 2.4 (BT.1886 Cinema Master)
     int   output_mode;       // 0 = Display Rec.709 [0,1], 1 = Graded Linear AppleWG (for Apple Log 2)
+    float _pad_tail0;
+    float _pad_tail1;
 };
 
 __constant__ CinemaGradeParams c_grade;

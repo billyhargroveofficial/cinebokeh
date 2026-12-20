@@ -98,7 +98,10 @@ def test_temporal_denoiser_reduces_noise_without_smearing_edge(compiler: NVRTCCo
         noisy[..., :3] += torch.randn((H, W, 3), device=compiler.device) * 0.018
         slots.append(dn.push_frame(noisy))
 
-    out = dn.denoise_slot(slots[2], [slots[0], slots[1], slots[3], slots[4]])
+    # Linear sigma=0.018 at R=0.18 maps to VST sigma ~0.0415; set h_y/motion_thresh accordingly
+    out = dn.denoise_slot(
+        slots[2], [slots[0], slots[1], slots[3], slots[4]], h_y=0.055, h_c=0.08, motion_thresh=0.18
+    )
     # Measure noise std on left flat patch away from border/edge
     patch_noisy_std = 0.018
     patch_out_std = float(out[32 : H - 32, 32 : W // 2 - 16, 1].std().item())
