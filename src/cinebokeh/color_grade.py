@@ -217,13 +217,15 @@ class CinemaLookPreset:
     bg_gel_cct: float = 6504.0   # < 6504 cools BG (e.g. 5000K -> 6504K = 1/2 CTB studio gel)
     bg_gel_duv: float = 0.0      # > 0 removes green cast from BG (1/8 Minus-Green = +0.0035)
     bg_gel_ev_bias: float = 0.0  # extra studio flag EV bias for this look
+    fg_warmth_k: float = 0.0     # creative FG warmth offset in Kelvin (e.g. +130K golden key)
+    exposure_ev_bias: float = 0.0  # creative EV offset relative to canonical +0.80 EV target
     # Temporal Denoiser defaults (before Bokeh/Look)
     denoise_luma: float = 0.014
     denoise_chroma: float = 0.038
     denoise_motion_thresh: float = 0.075
 
     def to_c_struct(self, cal: SceneCalibration, output_mode: int = 0) -> CinemaGradeParamsC:
-        fg_wb = build_cat16_wb_matrix_applewg(cal.fg_cct_src, cal.fg_duv_src, 6504.0, 0.0, 0.90)
+        fg_wb = build_cat16_wb_matrix_applewg(cal.fg_cct_src + self.fg_warmth_k, cal.fg_duv_src, 6504.0, 0.0, 0.90)
         # Compose scene BG calibration with look's creative BG gel (e.g. 1/2 CTB + 1/8 Minus-Green)
         m_bg_cal = np.array(
             build_cat16_wb_matrix_applewg(cal.bg_cct_src, cal.bg_duv_src, 6504.0, 0.0, 0.85), dtype=np.float64
@@ -235,7 +237,7 @@ class CinemaLookPreset:
         tot_bg_ev = cal.bg_exposure_ev + self.bg_gel_ev_bias
         enable_dual = 1 if (abs(tot_bg_ev) > 1e-4 or bg_wb != fg_wb) else 0
         return CinemaGradeParamsC(
-            exposure_gain=2.0**cal.exposure_ev,
+            exposure_gain=2.0 ** (cal.exposure_ev + self.exposure_ev_bias),
             bg_exposure_gain=2.0**tot_bg_ev,
             deflare=cal.deflare,
             shadow_lift=cal.shadow_lift,
@@ -399,6 +401,39 @@ CINEMA_LOOKS: dict[str, CinemaLookPreset] = {
         bg_gel_cct=5600.0,
         bg_gel_duv=0.0020,
         bg_gel_ev_bias=-0.10,
+    ),
+    "flagship_botanical_9b": CinemaLookPreset(
+        name="flagship_botanical_9b",
+        description="Flagship RED Botanical Sage (9B): Broadcast-calibrated 68 IRE rich golden-peach skin (123 deg I-line), lush botanical sage green, clean whites, C2 highlight knee, fine 250D grain",
+        contrast=1.14,
+        contrast_chroma=0.30,
+        sub_gamma_all=1.26,
+        sub_density_mix=0.41,
+        tetra_kappa=32.0,
+        tetra_dhue_deg=(1.5, -1.0, -4.0, 18.0, 8.0, -8.0, 0.0),
+        tetra_sat=(1.18, 1.26, 1.14, 1.22, 1.18, 1.12, 1.04),
+        tetra_ev=(-0.04, -0.09, -0.04, -0.08, 0.0, 0.0, 0.0),
+        split_shadow_rgb=(-0.045, 0.008, 0.042),
+        split_hi_rgb=(0.035, 0.010, -0.038),
+        split_strength=0.38,
+        drt_log_max=6.0,
+        drt_slope=2.30,
+        drt_midgray_out=0.180,
+        mtf_softness=0.20,
+        bpm_strength=0.055,
+        hal_lambda_4k=11.0,
+        hal_r=0.11,
+        hal_g=0.032,
+        grain_strength=0.0055,
+        grain_chroma_mix=0.35,
+        grain_size_mul=0.80,
+        hi_knee_strength=0.78,
+        despill_strength=0.45,
+        bg_gel_cct=5820.0,
+        bg_gel_duv=0.0018,
+        bg_gel_ev_bias=0.08,
+        fg_warmth_k=135.0,
+        exposure_ev_bias=-0.22,
     ),
 }
 
