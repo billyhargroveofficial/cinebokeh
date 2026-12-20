@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw
 from .color_grade import (
     CINEMA_LOOKS,
     CinemaGradeGPU,
+    CubeLUT3DGPU,
     FilmOpticsGPU,
     SceneCalibration,
     TemporalDenoiserGPU,
@@ -477,10 +478,20 @@ def cmd_look_frame(args: argparse.Namespace) -> None:
             lin_raw, alpha, target_skin_p75_ev=args.target_skin_ev, target_bg_drop_ev=args.bg_flag_ev
         )
     )
-    print(f"[cinebokeh] SceneCalibration: {cal}")
+    print(
+        f"\n[cinebokeh] === CLOSED-LOOP CANONICAL SCOPE VERIFICATION ===\n"
+        f"  Skin P75 (EV):  raw {cal.measured_skin_p75_ev:+.2f} -> norm {cal.post_skin_p75_ev:+.2f} (target {args.target_skin_ev:+.2f})\n"
+        f"  Skin Hue (deg): raw {cal.measured_skin_hue_deg:6.2f} -> norm {cal.post_skin_hue_deg:6.2f} (target 123.00 I-line)\n"
+        f"  BG Med (EV):    raw {cal.measured_bg_med_ev:+.2f} -> norm {cal.post_bg_med_ev:+.2f}\n"
+        f"  Shadow P02(EV): raw {cal.measured_shadow_p02_ev:+.2f} -> norm {cal.post_shadow_p02_ev:+.2f}\n"
+        f"  Hi P99.5 (EV):  raw {cal.measured_hi_p995_ev:+.2f} -> norm {cal.post_hi_p995_ev:+.2f}\n"
+        f"  Solved params:  exposure_ev={cal.exposure_ev:+.3f}, bg_ev={cal.bg_exposure_ev:+.3f}, "
+        f"fg_cct={cal.fg_cct_src:.0f}K, fg_duv={cal.fg_duv_src:+.5f}, deflare={cal.deflare:.4f}\n"
+    )
 
     bokeh_preset = _apply_preset_overrides(get_preset(args.preset), args).with_overrides(grain_amount=0.0)
-    looks = [x.strip() for x in (args.looks or "kodak_500t_2383,red_commercial,moody_emerald_3513").split(",")]
+    looks = [x.strip() for x in (args.looks or "hollywood_teal_orange,kodak_500t_2383,red_commercial").split(",")]
+    lut_gpu = CubeLUT3DGPU(engine.compiler, args.lut, W, H) if args.lut else None
     qc_dir = Path(args.qc_dir)
     qc_dir.mkdir(parents=True, exist_ok=True)
     cal.to_json(qc_dir / "scene_calibration.json")
@@ -522,6 +533,22 @@ def cmd_look_frame(args: argparse.Namespace) -> None:
         print(f"[cinebokeh] look={lname:20s} full_gpu_pipeline={dt_ms:6.2f} ms ({1000.0/dt_ms:5.1f} fps)")
         rendered_map[lname] = _disp4k_to_u8(disp)
 
+    if lut_gpu is not None:
+        base_look = get_cinema_look("hollywood_teal_orange")
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        lin_cal = grade.apply_pre_exposure_wb(lin_raw, alpha_4k, base_look, cal)
+        lin_bk = engine.process_linear_frame(lin_cal, inv_depth_m, alpha, bokeh_preset, frame_index=0)
+        lin_opt = optics.apply_bloom_halation_mtf(lin_bk, base_look)
+        disp = lut_gpu.apply(lin_opt, shaper=args.lut_shaper, out_gamma_adjust=2.4 / 2.2)
+        disp = optics.apply_silver_halide_grain(disp, base_look, frame_index=0)
+        torch.cuda.synchronize()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        lut_lbl = Path(args.lut).stem
+        print(f"[cinebokeh] lut={lut_lbl:22s} full_gpu_pipeline={dt_ms:6.2f} ms ({1000.0/dt_ms:5.1f} fps)")
+        rendered_map[lut_lbl] = _disp4k_to_u8(disp)
+        looks.append(lut_lbl)
+
     alpha_u8 = (alpha.clamp(0.0, 1.0).detach().cpu().numpy() * 255.0 + 0.5).astype(np.uint8)
     iz = inv_depth_m.detach().cpu().numpy()
     p99 = max(float(np.percentile(iz, 99.5)), 1e-4)
@@ -559,6 +586,7 @@ def cmd_cinema(args: argparse.Namespace) -> None:
 
     bokeh_preset = _apply_preset_overrides(get_preset(args.preset), args).with_overrides(grain_amount=0.0)
     look = get_cinema_look(args.look)
+    lut_gpu = CubeLUT3DGPU(engine.compiler, args.lut, W, H) if args.lut else None
 
     depth_model = DepthPro2Streamer(
         preset=args.depth_model, f_px_ref=args.f_px_ref, infer_size=(720, 1280), window=args.depth_window, device=engine.device
@@ -618,7 +646,10 @@ def cmd_cinema(args: argparse.Namespace) -> None:
         lin_cal = grade.apply_pre_exposure_wb(lin_clean, alpha_4k, look, cal)
         lin_bk = engine.process_linear_frame(lin_cal, inv_depth_m, alpha, bokeh_preset, frame_index=fidx)
         lin_opt = optics.apply_bloom_halation_mtf(lin_bk, look)
-        disp = grade.apply_look_and_drt(lin_opt, look, cal, output_mode=0)
+        if lut_gpu is not None:
+            disp = lut_gpu.apply(lin_opt, shaper=args.lut_shaper, out_gamma_adjust=2.4 / 2.2)
+        else:
+            disp = grade.apply_look_and_drt(lin_opt, look, cal, output_mode=0)
         disp = optics.apply_silver_halide_grain(disp, look, frame_index=fidx)
 
         y_o, u_o, v_o = split_yuv422p10le_gpu(gpu_out, W, H)
@@ -776,25 +807,29 @@ def main() -> None:
     _add_optical_args(p_c)
     p_c.set_defaults(func=cmd_calibrate)
 
-    p_lf = sub.add_parser("look-frame", help="Render 1 native 4K frame across 3 cinema looks + 200% QC crops")
+    p_lf = sub.add_parser("look-frame", help="Render 1 native 4K frame across cinema looks + optional 3D .cube LUT")
     p_lf.add_argument("input")
     p_lf.add_argument("--start", type=float, default=0.0)
-    p_lf.add_argument("--looks", default="kodak_500t_2383,red_commercial,moody_emerald_3513")
+    p_lf.add_argument("--looks", default="hollywood_teal_orange,kodak_500t_2383")
+    p_lf.add_argument("--lut", default=None, help="Optional path to external 3D .cube Show LUT (e.g. Kodak 2383 D65.cube)")
+    p_lf.add_argument("--lut-shaper", default="cineon", choices=["identity", "cineon", "applelog", "acescct"])
     p_lf.add_argument("--calibration", default=None, help="Optional scene_calibration.json path")
     p_lf.add_argument("--target-skin-ev", type=float, default=0.80)
-    p_lf.add_argument("--bg-flag-ev", type=float, default=-0.40)
+    p_lf.add_argument("--bg-flag-ev", type=float, default=-0.35)
     p_lf.add_argument("--qc-dir", required=True)
     _add_optical_args(p_lf)
     p_lf.set_defaults(func=cmd_look_frame)
 
-    p_cin = sub.add_parser("cinema", help="Full streaming 4K Cinema Pipeline: Temporal Denoise -> Calibrate -> Bokeh -> BPM+Halation -> Film Look -> 35mm Grain")
+    p_cin = sub.add_parser("cinema", help="Full streaming 4K Cinema Pipeline: Temporal Denoise -> Calibrate -> Bokeh -> BPM+Halation -> Film Look / .cube LUT -> 35mm Grain")
     p_cin.add_argument("input")
     p_cin.add_argument("--start", type=float, default=0.0)
     p_cin.add_argument("--frames", type=int, default=None)
-    p_cin.add_argument("--look", default="kodak_500t_2383", choices=list(CINEMA_LOOKS.keys()))
+    p_cin.add_argument("--look", default="hollywood_teal_orange", choices=list(CINEMA_LOOKS.keys()))
+    p_cin.add_argument("--lut", default=None, help="Optional external 3D .cube Show LUT")
+    p_cin.add_argument("--lut-shaper", default="cineon", choices=["identity", "cineon", "applelog", "acescct"])
     p_cin.add_argument("--calibration", default=None)
     p_cin.add_argument("--target-skin-ev", type=float, default=0.80)
-    p_cin.add_argument("--bg-flag-ev", type=float, default=-0.40)
+    p_cin.add_argument("--bg-flag-ev", type=float, default=-0.35)
     p_cin.add_argument("--no-denoise", action="store_true")
     p_cin.add_argument("--static-bg-depth", action="store_true")
     p_cin.add_argument("--encoder", default="prores_aw", choices=["prores_aw", "prores_ks"])

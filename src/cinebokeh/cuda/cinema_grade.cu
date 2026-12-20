@@ -54,9 +54,9 @@ struct alignas(16) CinemaGradeParams {
     float drt_slope;         // Sigmoid midtone slope (2.1..2.6, default 2.35)
     float drt_midgray_out;   // Target display mid-gray linear (0.10..0.18, cinema 10-nit = 0.115)
     float display_gamma;     // 2.2 (Web/YouTube/Telegram) or 2.4 (BT.1886 Cinema Master)
-    int   output_mode;       // 0 = Display Rec.709 [0,1], 1 = Graded Linear AppleWG (for Apple Log 2)
-    float _pad_tail0;
-    float _pad_tail1;
+    int   output_mode;       // 0 = Display Rec.709 [0,1], 1 = Graded Linear AppleWG (for Apple Log 2 / 3D LUT)
+    float hi_knee_strength;  // C2 algebraic highlight compression above +1.8 EV (0.0..1.0, default 0.40)
+    float despill_strength;  // Luminance-invariant linear green-wall bounce despill on FG (0.0..1.0)
 };
 
 __constant__ CinemaGradeParams c_grade;
@@ -98,6 +98,28 @@ extern "C" __global__ void k_cinema_pre_exposure_wb(
     }
 
     float3 fg_c = mul3(c_grade.fg_wb, rgb);
+
+    // Luminance-invariant linear green-wall bounce despill on FG (Norm Scout 3: doubleRedAvg in AppleWG)
+    if (c_grade.despill_strength > 1e-4f) {
+        // Analytical Rec.709 doubleRedAvg hyperplane (G - (2/3)*R - (1/3)*B) projected into AppleWG
+        float spill = -1.24865622f * fg_c.x + 1.72441377f * fg_c.y - 0.47575755f * fg_c.z;
+        constexpr float tau = 0.004f;
+        float s_pos = 0.5f * (spill + sqrtf(spill * spill + tau * tau)) - 0.5f * tau;
+        if (s_pos > 1e-6f) {
+            float k = c_grade.despill_strength * s_pos;
+            // Remove green along e_G_709->AWG while preserving exact photometric luminance Y
+            float3 d_raw = make_float3(
+                fg_c.x - k * 0.25935339f,
+                fg_c.y - k * 0.80460885f,
+                fg_c.z - k * 0.13375585f
+            );
+            float y_orig = lum_applewg(fg_c);
+            float y_new  = lum_applewg(d_raw);
+            float l_add  = y_orig - y_new;
+            fg_c = make_float3(d_raw.x + l_add, d_raw.y + l_add, d_raw.z + l_add);
+        }
+    }
+
     fg_c.x = fg_c.x * c_grade.exposure_gain + c_grade.shadow_lift;
     fg_c.y = fg_c.y * c_grade.exposure_gain + c_grade.shadow_lift;
     fg_c.z = fg_c.z * c_grade.exposure_gain + c_grade.shadow_lift;
@@ -105,15 +127,36 @@ extern "C" __global__ void k_cinema_pre_exposure_wb(
     float3 out_c = fg_c;
     if (c_grade.enable_dual_bg && alpha_4k != nullptr) {
         float a = fminf(fmaxf(alpha_4k[idx], 0.0f), 1.0f);
-        if (a < 0.999f) {
+        // Hair-edge safe weight w_fg = 1 - (1 - a)^2 keeps wispy hair strands warm/FG-balanced
+        float oma = 1.0f - a;
+        float w_fg = 1.0f - oma * oma;
+        if (w_fg < 0.999f) {
             float3 bg_c = mul3(c_grade.bg_wb, rgb);
             float bg_g = c_grade.exposure_gain * c_grade.bg_exposure_gain;
             bg_c.x = bg_c.x * bg_g + c_grade.shadow_lift;
             bg_c.y = bg_c.y * bg_g + c_grade.shadow_lift;
             bg_c.z = bg_c.z * bg_g + c_grade.shadow_lift;
-            out_c.x = a * fg_c.x + (1.0f - a) * bg_c.x;
-            out_c.y = a * fg_c.y + (1.0f - a) * bg_c.y;
-            out_c.z = a * fg_c.z + (1.0f - a) * bg_c.z;
+            out_c.x = w_fg * fg_c.x + (1.0f - w_fg) * bg_c.x;
+            out_c.y = w_fg * fg_c.y + (1.0f - w_fg) * bg_c.y;
+            out_c.z = w_fg * fg_c.z + (1.0f - w_fg) * bg_c.z;
+        }
+    }
+
+    // C2-smooth algebraic highlight shoulder above +1.8 EV (Y_k = 0.18 * 2^1.8 = 0.6268)
+    // + Mantiuk et al. (2009) Eq. 3 hue-preserving RGB recovery (tames hot cheek/window, untouched on +0.8 EV skin!)
+    if (c_grade.hi_knee_strength > 1e-4f) {
+        float Y = lum_applewg(out_c);
+        constexpr float Y_k = 0.62680f; // +1.80 EV above 0.18
+        if (Y > Y_k) {
+            float excess = Y - Y_k;
+            float W_sh = 1.15f / fmaxf(c_grade.hi_knee_strength, 0.05f);
+            float Y_out = Y_k + excess * rsqrtf(1.0f + (excess / W_sh) * (excess / W_sh));
+            float s_rat = Y_out / fmaxf(Y, 1e-6f);
+            // Mantiuk (2009) Eq. 3 chroma-preserving compression (0 NaN on negative channels, 15x less skin hue drift)
+            float c_comp = fminf(fmaxf(powf(s_rat, 0.8552f), 0.25f), 1.0f);
+            out_c.x = Y_out + (out_c.x - Y) * (s_rat * (0.65f + 0.35f * c_comp));
+            out_c.y = Y_out + (out_c.y - Y) * (s_rat * (0.65f + 0.35f * c_comp));
+            out_c.z = Y_out + (out_c.z - Y) * (s_rat * (0.65f + 0.35f * c_comp));
         }
     }
 
@@ -332,13 +375,16 @@ extern "C" __global__ void k_cinema_look_and_drt(
     // 4. 7-Node Skin-Locked Smooth Tetrahedral Color Warp
     c2020 = apply_smooth_tetra7(c2020);
 
-    // 5. Scene-Referred Kodak 2383 Zone-Weighted Split-Tone (neutral 0.18 anchored!)
+    // 5. Bell-Windowed White-Safe 2383 Split-Tone (neutral 0.18 AND +4.5 EV peak white strictly locked!)
     if (c_grade.split_strength > 1e-5f) {
         float l2020 = fmaxf(0.2627f * c2020.x + 0.6780f * c2020.y + 0.0593f * c2020.z, 1e-6f);
         float stops = log2f(l2020 / 0.18f);
-        // Shadow weight peaks below -1.5 stops, Highlight weight peaks above +1.0 stop, ~0 at 0.18
-        float w_sh = 1.0f / (1.0f + expf( 1.6f * (stops + 1.4f)));
-        float w_hi = 1.0f / (1.0f + expf(-1.4f * (stops - 1.1f)));
+        // Double-gated log-Gaussian shadow bell (-2.2 EV) & warm upper-mid/highlight bell (+1.4 EV)
+        // Decays cleanly to 0.0 at BOTH 0.18 neutral gray AND +4.5 EV specular white!
+        float z_sh = (stops + 2.2f) / 1.35f;
+        float z_hi = (stops - 1.4f) / 1.15f;
+        float w_sh = expf(-0.5f * z_sh * z_sh) * (1.0f / (1.0f + expf( 2.8f * (stops + 0.35f))));
+        float w_hi = expf(-0.5f * z_hi * z_hi) * (1.0f / (1.0f + expf(-2.8f * (stops - 0.35f))));
         float s = c_grade.split_strength;
         c2020.x *= exp2f(s * (w_sh * c_grade.split_shadow_r + w_hi * c_grade.split_hi_r));
         c2020.y *= exp2f(s * (w_sh * c_grade.split_shadow_g + w_hi * c_grade.split_hi_g));

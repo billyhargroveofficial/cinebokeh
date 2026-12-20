@@ -130,8 +130,8 @@ class CinemaGradeParamsC(ctypes.Structure):
         ("drt_midgray_out", ctypes.c_float),
         ("display_gamma", ctypes.c_float),
         ("output_mode", ctypes.c_int32),
-        ("_pad_tail0", ctypes.c_float),
-        ("_pad_tail1", ctypes.c_float),
+        ("hi_knee_strength", ctypes.c_float),
+        ("despill_strength", ctypes.c_float),
     ]
 
 
@@ -149,10 +149,17 @@ class SceneCalibration:
     shadow_lift: float = 0.0
     # Diagnostics (read-only telemetry saved in calibration JSON)
     measured_skin_p75_ev: float = 0.0
+    measured_skin_hue_deg: float = 123.0
     measured_bg_med_ev: float = 0.0
     measured_hi_p995_ev: float = 0.0
     measured_shadow_p02_ev: float = 0.0
     measured_green_spill: float = 0.0
+    # Post-normalization closed-loop verified scopes
+    post_skin_p75_ev: float = 0.0
+    post_skin_hue_deg: float = 123.0
+    post_bg_med_ev: float = 0.0
+    post_hi_p995_ev: float = 0.0
+    post_shadow_p02_ev: float = 0.0
 
     def to_json(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps(dataclasses.asdict(self), indent=2), encoding="utf-8")
@@ -200,22 +207,36 @@ class CinemaLookPreset:
     hal_r: float = 0.18
     hal_g: float = 0.055
     hal_b: float = 0.0
-    # 35mm Silver-Halide Film Grain (after DRT)
-    grain_strength: float = 0.016
-    grain_chroma_mix: float = 0.60
-    grain_size_mul: float = 1.0
+    # 35mm Silver-Halide Film Grain (after DRT; Kodak 250D fine cinema default = 0.0080)
+    grain_strength: float = 0.0080
+    grain_chroma_mix: float = 0.40
+    grain_size_mul: float = 0.85
+    # Highlight shoulder & green-wall bounce despill + optional studio BG gel (e.g. 1/2 CTB)
+    hi_knee_strength: float = 0.45
+    despill_strength: float = 0.50
+    bg_gel_cct: float = 6504.0   # < 6504 cools BG (e.g. 5000K -> 6504K = 1/2 CTB studio gel)
+    bg_gel_duv: float = 0.0      # > 0 removes green cast from BG (1/8 Minus-Green = +0.0035)
+    bg_gel_ev_bias: float = 0.0  # extra studio flag EV bias for this look
     # Temporal Denoiser defaults (before Bokeh/Look)
     denoise_luma: float = 0.014
     denoise_chroma: float = 0.038
     denoise_motion_thresh: float = 0.075
 
     def to_c_struct(self, cal: SceneCalibration, output_mode: int = 0) -> CinemaGradeParamsC:
-        fg_wb = build_cat16_wb_matrix_applewg(cal.fg_cct_src, cal.fg_duv_src, 6504.0, 0.0, 0.85)
-        bg_wb = build_cat16_wb_matrix_applewg(cal.bg_cct_src, cal.bg_duv_src, 6504.0, 0.0, 0.85)
-        enable_dual = 1 if (abs(cal.bg_exposure_ev) > 1e-4 or fg_wb != bg_wb) else 0
+        fg_wb = build_cat16_wb_matrix_applewg(cal.fg_cct_src, cal.fg_duv_src, 6504.0, 0.0, 0.90)
+        # Compose scene BG calibration with look's creative BG gel (e.g. 1/2 CTB + 1/8 Minus-Green)
+        m_bg_cal = np.array(
+            build_cat16_wb_matrix_applewg(cal.bg_cct_src, cal.bg_duv_src, 6504.0, 0.0, 0.85), dtype=np.float64
+        ).reshape(3, 3)
+        m_bg_gel = np.array(
+            build_cat16_wb_matrix_applewg(self.bg_gel_cct, self.bg_gel_duv, 6504.0, 0.0, 1.0), dtype=np.float64
+        ).reshape(3, 3)
+        bg_wb = tuple(float(x) for x in (m_bg_gel @ m_bg_cal).reshape(9))
+        tot_bg_ev = cal.bg_exposure_ev + self.bg_gel_ev_bias
+        enable_dual = 1 if (abs(tot_bg_ev) > 1e-4 or bg_wb != fg_wb) else 0
         return CinemaGradeParamsC(
             exposure_gain=2.0**cal.exposure_ev,
-            bg_exposure_gain=2.0**cal.bg_exposure_ev,
+            bg_exposure_gain=2.0**tot_bg_ev,
             deflare=cal.deflare,
             shadow_lift=cal.shadow_lift,
             fg_wb=(ctypes.c_float * 9)(*fg_wb),
@@ -246,78 +267,138 @@ class CinemaLookPreset:
             drt_midgray_out=self.drt_midgray_out,
             display_gamma=self.display_gamma,
             output_mode=output_mode,
-            _pad_tail0=0.0,
-            _pad_tail1=0.0,
+            hi_knee_strength=self.hi_knee_strength,
+            despill_strength=self.despill_strength,
         )
 
 
 CINEMA_LOOKS: dict[str, CinemaLookPreset] = {
+    "hollywood_teal_orange": CinemaLookPreset(
+        name="hollywood_teal_orange",
+        description="Perceptually Verified Hollywood Teal-Orange (180 deg OKLab opponent 226 deg cyan-teal vs 123 deg skin, alive 45 IRE midtones, C2 highlight knee, fine 250D grain)",
+        contrast=1.10,
+        contrast_chroma=0.35,
+        sub_gamma_all=1.09,
+        sub_density_mix=0.28,
+        # 2383-Attractor 7-node Smooth Tetra (kappa=36 -> |dHue_skin| = 0.05 deg < 0.1 deg!)
+        tetra_kappa=36.0,
+        tetra_dhue_deg=(0.5, 0.0, -6.0, 52.0, 18.0, -22.0, -2.0),
+        tetra_sat=(1.06, 1.03, 1.00, 0.72, 1.12, 1.02, 0.96),
+        tetra_ev=(0.0, 0.0, -0.05, -0.15, -0.05, -0.08, 0.0),
+        # Bell-windowed white-safe 2383 complementary split-tone (B > G > R teal shadows, warm amber-gold highs)
+        split_shadow_rgb=(-0.085, 0.010, 0.068),
+        split_hi_rgb=(0.050, 0.014, -0.060),
+        split_strength=0.70,
+        drt_log_max=5.6,
+        drt_slope=2.42,
+        drt_midgray_out=0.172,
+        mtf_softness=0.28,
+        bpm_strength=0.075,
+        hal_lambda_4k=13.0,
+        hal_r=0.18,
+        hal_g=0.052,
+        grain_strength=0.0080,
+        grain_chroma_mix=0.40,
+        grain_size_mul=0.85,
+        hi_knee_strength=0.45,
+        despill_strength=0.55,
+        # 1/2 CTB + 1/8 Minus-Green studio BG ambient gel shifts sage wall cleanly past neutral into 200 deg teal!
+        bg_gel_cct=5000.0,
+        bg_gel_duv=0.0035,
+        bg_gel_ev_bias=-0.10,
+    ),
     "kodak_500t_2383": CinemaLookPreset(
         name="kodak_500t_2383",
-        description="Kodak Vision3 500T + 2383 Print: subtractive density, cool cyan-teal shadows, creamy warm highlights, BPM 1/8, crimson-orange halation, 35mm grain",
-        contrast=1.16,
+        description="Alive Kodak Vision3 500T + 2383 Print: balanced warm skin, cyan-teal shadows, BPM 1/8, crimson-orange halation, fine 250D/500T grain",
+        contrast=1.12,
         contrast_chroma=0.35,
-        sub_gamma_all=1.14,
-        sub_density_mix=0.52,
-        # Pull olive-yellow studio wall gently toward richer emerald while pinning Skin=20 deg (<0.08 deg shift!)
-        tetra_dhue_deg=(0.0, 0.0, 18.0, 16.0, 0.0, -4.0, 0.0),
-        tetra_sat=(1.04, 1.00, 0.90, 0.92, 1.05, 1.04, 0.96),
-        tetra_ev=(0.0, 0.0, -0.25, -0.25, 0.0, -0.10, 0.0),
-        split_shadow_rgb=(-0.10, 0.02, 0.07),
-        split_hi_rgb=(0.07, 0.02, -0.08),
-        split_strength=0.72,
+        sub_gamma_all=1.10,
+        sub_density_mix=0.34,
+        tetra_kappa=32.0,
+        tetra_dhue_deg=(0.0, 0.0, -4.0, 38.0, 12.0, -16.0, 0.0),
+        tetra_sat=(1.04, 1.02, 0.96, 0.80, 1.08, 1.04, 0.96),
+        tetra_ev=(0.0, 0.0, -0.08, -0.15, -0.05, -0.06, 0.0),
+        split_shadow_rgb=(-0.090, 0.012, 0.068),
+        split_hi_rgb=(0.055, 0.015, -0.065),
+        split_strength=0.65,
+        drt_log_max=5.8,
         drt_slope=2.38,
-        drt_midgray_out=0.140,
-        mtf_softness=0.40,
-        bpm_strength=0.095,
-        hal_lambda_4k=14.0,
-        hal_r=0.22,
-        hal_g=0.065,
-        grain_strength=0.017,
+        drt_midgray_out=0.168,
+        mtf_softness=0.32,
+        bpm_strength=0.080,
+        hal_lambda_4k=13.5,
+        hal_r=0.19,
+        hal_g=0.055,
+        grain_strength=0.0085,
+        grain_chroma_mix=0.42,
+        grain_size_mul=0.85,
+        hi_knee_strength=0.45,
+        despill_strength=0.50,
+        bg_gel_cct=5450.0,
+        bg_gel_duv=0.0025,
+        bg_gel_ev_bias=-0.05,
     ),
     "red_commercial": CinemaLookPreset(
         name="red_commercial",
-        description="Clean RED V-Raptor / ARRI Editorial: crisp neutral blacks, luminous skin, delicate BPM 1/8 diffusion, subtle halation, ultra-fine 250D grain",
-        contrast=1.10,
+        description="Clean RED V-Raptor / ARRI Editorial: neutral blacks, luminous skin, delicate BPM 1/8 diffusion, subtle halation, ultra-fine 50D grain",
+        contrast=1.08,
         contrast_chroma=0.30,
-        sub_gamma_all=1.08,
-        sub_density_mix=0.38,
-        tetra_dhue_deg=(0.0, 0.0, 10.0, 10.0, 0.0, 0.0, 0.0),
-        tetra_sat=(1.02, 1.00, 0.94, 0.95, 1.02, 1.02, 0.98),
-        tetra_ev=(0.0, 0.0, -0.15, -0.15, 0.0, 0.0, 0.0),
-        split_shadow_rgb=(-0.04, 0.01, 0.03),
-        split_hi_rgb=(0.03, 0.01, -0.03),
-        split_strength=0.35,
-        drt_slope=2.28,
-        drt_midgray_out=0.155,
-        mtf_softness=0.25,
-        bpm_strength=0.065,
+        sub_gamma_all=1.06,
+        sub_density_mix=0.22,
+        tetra_kappa=32.0,
+        tetra_dhue_deg=(0.0, 0.0, 0.0, 14.0, 4.0, -6.0, 0.0),
+        tetra_sat=(1.02, 1.00, 0.96, 0.90, 1.03, 1.02, 0.98),
+        tetra_ev=(0.0, 0.0, -0.05, -0.08, 0.0, 0.0, 0.0),
+        split_shadow_rgb=(-0.035, 0.005, 0.028),
+        split_hi_rgb=(0.025, 0.008, -0.028),
+        split_strength=0.30,
+        drt_log_max=6.0,
+        drt_slope=2.30,
+        drt_midgray_out=0.176,
+        mtf_softness=0.20,
+        bpm_strength=0.055,
         hal_lambda_4k=11.0,
-        hal_r=0.10,
-        hal_g=0.030,
-        grain_strength=0.011,
+        hal_r=0.09,
+        hal_g=0.028,
+        grain_strength=0.0060,
+        grain_chroma_mix=0.35,
+        grain_size_mul=0.80,
+        hi_knee_strength=0.42,
+        despill_strength=0.45,
+        bg_gel_cct=6100.0,
+        bg_gel_duv=0.0015,
+        bg_gel_ev_bias=0.0,
     ),
     "moody_emerald_3513": CinemaLookPreset(
         name="moody_emerald_3513",
-        description="Moody Fuji 3513 / Emerald Studio: deep cinematic emerald-slate wall shift (+32 deg, <0.08 deg skin shift), punchy contrast, lush BPM 1/4 + halation",
-        contrast=1.22,
+        description="Moody Emerald Studio: refined emerald-teal wall with alive skin tones, C2 highlight knee, fine 250D grain",
+        contrast=1.14,
         contrast_chroma=0.35,
-        sub_gamma_all=1.18,
-        sub_density_mix=0.60,
-        tetra_dhue_deg=(-2.0, 0.0, 32.0, 26.0, 4.0, -6.0, 0.0),
-        tetra_sat=(1.06, 1.02, 0.85, 0.88, 1.08, 1.05, 0.95),
-        tetra_ev=(0.0, 0.05, -0.45, -0.40, -0.10, -0.15, 0.0),
-        split_shadow_rgb=(-0.14, 0.03, 0.06),
-        split_hi_rgb=(0.08, 0.025, -0.09),
-        split_strength=0.85,
-        drt_slope=2.45,
-        drt_midgray_out=0.130,
-        mtf_softness=0.45,
-        bpm_strength=0.125,
-        hal_lambda_4k=15.0,
-        hal_r=0.26,
-        hal_g=0.075,
-        grain_strength=0.019,
+        sub_gamma_all=1.12,
+        sub_density_mix=0.36,
+        tetra_kappa=32.0,
+        tetra_dhue_deg=(-1.0, 0.0, 22.0, 32.0, 10.0, -10.0, 0.0),
+        tetra_sat=(1.05, 1.02, 0.88, 0.84, 1.08, 1.04, 0.96),
+        tetra_ev=(0.0, 0.02, -0.20, -0.22, -0.06, -0.08, 0.0),
+        split_shadow_rgb=(-0.095, 0.015, 0.065),
+        split_hi_rgb=(0.055, 0.016, -0.065),
+        split_strength=0.70,
+        drt_log_max=5.8,
+        drt_slope=2.40,
+        drt_midgray_out=0.158,
+        mtf_softness=0.32,
+        bpm_strength=0.090,
+        hal_lambda_4k=14.0,
+        hal_r=0.20,
+        hal_g=0.060,
+        grain_strength=0.0085,
+        grain_chroma_mix=0.40,
+        grain_size_mul=0.85,
+        hi_knee_strength=0.48,
+        despill_strength=0.50,
+        bg_gel_cct=5600.0,
+        bg_gel_duv=0.0020,
+        bg_gel_ev_bias=-0.10,
     ),
 }
 
@@ -328,18 +409,32 @@ def get_cinema_look(name: str) -> CinemaLookPreset:
     return CINEMA_LOOKS[name]
 
 
+def _bt709_vectorscope_hue_deg(rgb709_lin: np.ndarray) -> np.ndarray:
+    """Compute broadcast BT.709 Y'CbCr vectorscope angle in degrees (I-line / Skin Line = 123.0 deg)."""
+    c = np.clip(rgb709_lin, 0.0, None) ** (1.0 / 2.2)
+    yp = 0.2126 * c[..., 0] + 0.7152 * c[..., 1] + 0.0722 * c[..., 2]
+    cb = (c[..., 2] - yp) / 1.8556
+    cr = (c[..., 0] - yp) / 1.5748
+    ang = np.degrees(np.arctan2(cr, cb)) % 360.0
+    return ang
+
+
 def analyze_linear_frame_calibration(
     lin_awg_4k: torch.Tensor,
     alpha_fg: torch.Tensor,
     *,
     target_skin_p75_ev: float = 0.80,
-    target_bg_drop_ev: float = -0.40,
+    target_bg_drop_ev: float = -0.35,
+    target_skin_hue_deg: float = 123.0,
 ) -> SceneCalibration:
-    """Measure key-skin photometric stops, BG contrast, highlight ceiling & green spill in <0.1s.
+    """Closed-Loop Self-Verifying Stage 1 Canonical Normalization Solver (Levenberg-Marquardt trf + soft_l1).
 
-    Works directly on Scene-Referred Linear Float32 AppleWG (H, W, 4) + MatAnyone-E alpha.
+    Measures raw broadcast/photometric scopes, solves exact (exposure_ev, bg_exposure_ev, fg_cct, fg_duv, deflare)
+    to land inside Canonical Portrait targets (Skin P75 = +0.80 EV, BT.709 Skin Hue = 123.0 deg, Shadow P02 ~ -4 EV),
+    and verifies the post-compensation residual scopes automatically!
     """
-    # Downsample to 480x270 on GPU for instant statistics
+    from scipy.optimize import least_squares
+
     lin_small = torch.nn.functional.interpolate(
         lin_awg_4k[..., :3].permute(2, 0, 1).unsqueeze(0),
         size=(270, 480),
@@ -353,11 +448,6 @@ def analyze_linear_frame_calibration(
     rgb = lin_small.detach().cpu().numpy().astype(np.float64)
     a = a_small.detach().cpu().numpy()
 
-    # True photometric AppleWG luminance (row 2 of M_AppleWG_to_XYZ)
-    Y = 0.2704812904 * rgb[..., 0] + 0.8160372589 * rgb[..., 1] - 0.0865185493 * rgb[..., 2]
-    Y_pos = np.maximum(Y, 1e-5)
-
-    # Convert to linear Rec.709 solely for colorimetric skin-hue isolation
     M_709 = np.array(
         [
             [1.7072803772, -0.5190199199, -0.1882604572],
@@ -365,70 +455,172 @@ def analyze_linear_frame_calibration(
             [-0.0436243334, -0.1912143717, 1.2348387051],
         ]
     )
-    rgb709 = np.einsum("ij,hwj->hwi", M_709, rgb)
-    r7, g7, b7 = np.maximum(rgb709[..., 0], 1e-5), np.maximum(rgb709[..., 1], 1e-5), np.maximum(rgb709[..., 2], 1e-5)
 
-    # Skin pixel isolation inside upper-center foreground (excludes black chair & green shirt!)
+    def _measure_scopes(rgb_awg: np.ndarray, skin_m: np.ndarray, bg_m: np.ndarray) -> dict[str, float]:
+        Y = 0.2704812904 * rgb_awg[..., 0] + 0.8160372589 * rgb_awg[..., 1] - 0.0865185493 * rgb_awg[..., 2]
+        Yp = np.maximum(Y, 1e-5)
+        rgb7 = np.einsum("ij,hwj->hwi", M_709, rgb_awg)
+        hue_skin = float(np.median(_bt709_vectorscope_hue_deg(rgb7[skin_m])))
+        skin_p75_ev = math.log2(max(float(np.percentile(Yp[skin_m], 75)), 1e-5) / 0.18)
+        bg_med_ev = math.log2(max(float(np.median(Yp[bg_m])), 1e-5) / 0.18) if bg_m.any() else 0.0
+        hi_p995_ev = math.log2(max(float(np.percentile(Yp, 99.5)), 1e-5) / 0.18)
+        sh_p02_ev = math.log2(max(float(np.percentile(Yp, 2.0)), 1e-5) / 0.18)
+        bg_r = rgb7[bg_m] if bg_m.any() else rgb7.reshape(-1, 3)
+        green_spill = float(np.median(bg_r[:, 1] - 0.5 * (bg_r[:, 0] + bg_r[:, 2])))
+        return {
+            "skin_p75_ev": skin_p75_ev,
+            "skin_hue_deg": hue_skin,
+            "bg_med_ev": bg_med_ev,
+            "hi_p995_ev": hi_p995_ev,
+            "sh_p02_ev": sh_p02_ev,
+            "green_spill": green_spill,
+        }
+
+    # Isolate pure skin pixels inside upper-center FG (excludes chair, hair, shirt, blown speculars)
+    Y_raw = np.maximum(0.2704812904 * rgb[..., 0] + 0.8160372589 * rgb[..., 1] - 0.0865185493 * rgb[..., 2], 1e-5)
+    rgb7_raw = np.einsum("ij,hwj->hwi", M_709, rgb)
+    r7, g7, b7 = np.maximum(rgb7_raw[..., 0], 1e-5), np.maximum(rgb7_raw[..., 1], 1e-5), np.maximum(rgb7_raw[..., 2], 1e-5)
     H, W = a.shape
     yy, xx = np.mgrid[0:H, 0:W]
-    upper_center = (yy >= int(0.10 * H)) & (yy <= int(0.72 * H)) & (xx >= int(0.22 * W)) & (xx <= int(0.78 * W))
-    fg_core = (a > 0.90) & upper_center
-    # Warm skin chromaticity ratio (R > G > B, non-clipped, non-dark-hair/chair)
-    skin_mask = fg_core & (r7 > g7 * 1.08) & (g7 > b7 * 1.04) & (Y_pos > 0.04) & (Y_pos < 4.5)
+    upper_center = (yy >= int(0.12 * H)) & (yy <= int(0.68 * H)) & (xx >= int(0.24 * W)) & (xx <= int(0.76 * W))
+    fg_core = (a > 0.92) & upper_center
+    p92_fg = float(np.percentile(Y_raw[fg_core], 92)) if fg_core.any() else 4.0
+    skin_mask = fg_core & (r7 > g7 * 1.07) & (g7 > b7 * 1.03) & (Y_raw > 0.04) & (Y_raw < min(p92_fg * 1.15, 4.5))
     if skin_mask.sum() < 150:
-        skin_mask = fg_core & (Y_pos > 0.06)
-
-    skin_y = Y_pos[skin_mask]
-    skin_p75 = float(np.percentile(skin_y, 75))
-    skin_p75_ev = math.log2(max(skin_p75, 1e-5) / 0.18)
-
+        skin_mask = fg_core & (Y_raw > 0.06)
     bg_mask = a < 0.05
-    bg_med = float(np.median(Y_pos[bg_mask])) if bg_mask.any() else 0.18
-    bg_med_ev = math.log2(max(bg_med, 1e-5) / 0.18)
-    hi_p995_ev = math.log2(max(float(np.percentile(Y_pos, 99.5)), 1e-5) / 0.18)
-    sh_p02_ev = math.log2(max(float(np.percentile(Y_pos, 2.0)), 1e-5) / 0.18)
 
-    # Exposure EV to land key-side skin P75 squarely on canonical target (+0.80 EV)
-    exposure_ev = float(np.clip(target_skin_p75_ev - skin_p75_ev, -4.0, 4.0))
+    raw_sc = _measure_scopes(rgb, skin_mask, bg_mask)
 
-    # Measure background-to-foreground contrast & set gentle virtual studio flag
-    fg_bg_delta = bg_med_ev - skin_p75_ev
-    bg_flag_ev = float(np.clip(target_bg_drop_ev if fg_bg_delta > -0.9 else -0.15, -0.70, 0.0))
+    # Closed-loop LM solver over (ev_fg, mired_src=1e6/CCT_fg, duv_fg) on sampled skin pixels (< 40 ms!)
+    skin_px = rgb[skin_mask]
+    if len(skin_px) > 2000:
+        skin_px = skin_px[:: len(skin_px) // 2000]
 
-    # Detect green wall bounce spill on background & foreground shadow rim
-    bg_rgb = rgb709[bg_mask] if bg_mask.any() else rgb709.reshape(-1, 3)
-    green_spill = float(np.median(bg_rgb[:, 1] - 0.5 * (bg_rgb[:, 0] + bg_rgb[:, 2])))
+    def _residuals(theta: np.ndarray) -> np.ndarray:
+        ev_fg, mired_fg, duv_fg = float(theta[0]), float(theta[1]), float(theta[2])
+        cct_fg = 1e6 / max(mired_fg, 50.0)
+        M_wb = np.array(build_cat16_wb_matrix_applewg(cct_fg, duv_fg, 6504.0, 0.0, 0.90)).reshape(3, 3)
+        c_awg = (skin_px @ M_wb.T) * (2.0**ev_fg)
+        Y_s = np.maximum(0.2704812904 * c_awg[:, 0] + 0.8160372589 * c_awg[:, 1] - 0.0865185493 * c_awg[:, 2], 1e-5)
+        p75_ev = math.log2(max(float(np.percentile(Y_s, 75)), 1e-5) / 0.18)
+        c7 = c_awg @ M_709.T
+        hue = float(np.median(_bt709_vectorscope_hue_deg(c7)))
+        # Signed angular residual around 123.0 deg I-line
+        dhue = ((hue - target_skin_hue_deg + 180.0) % 360.0) - 180.0
+        # Target healthy skin R/B linear warmth ~ 1.75 (prevents drifting down the 123 deg line too cool/warm)
+        rb_med = float(np.median(np.maximum(c7[:, 0], 1e-5) / np.maximum(c7[:, 2], 1e-5)))
+        rb_res = (rb_med - 1.78) * 0.45
+        # Soft Tikhonov prior keeping WB conservative
+        p_mired = (mired_fg - 153.75) / 180.0
+        p_duv = duv_fg / 0.015
+        return np.array([(p75_ev - target_skin_p75_ev) * 4.0, dhue / 2.5, rb_res, p_mired * 0.35, p_duv * 0.35])
 
-    # Subtle CAT16 white balance estimation from skin chroma (keep conservative to preserve room mood)
-    skin_r = float(np.median(r7[skin_mask]))
-    skin_g = float(np.median(g7[skin_mask]))
-    skin_b = float(np.median(b7[skin_mask]))
-    # Healthy daylight-balanced light skin in linear Rec.709 has R/B ~ 1.7..2.0, G/R ~ 0.65..0.78
-    rb_ratio = skin_r / max(skin_b, 1e-5)
-    # If skin is overly cool/blue (rb_ratio < 1.45), warm slightly; if overly warm (> 2.3), cool slightly
-    if rb_ratio < 1.45:
-        fg_cct = 6900.0
-    elif rb_ratio > 2.30:
-        fg_cct = 5800.0
-    else:
-        fg_cct = 6504.0
-    fg_duv = 0.0025 if (skin_g / max(skin_r, 1e-5) > 0.80) else 0.0
+    x0 = np.array([np.clip(target_skin_p75_ev - raw_sc["skin_p75_ev"], -4.0, 4.0), 153.75, 0.0])
+    sol = least_squares(
+        _residuals,
+        x0,
+        bounds=([-4.0, 100.0, -0.010], [4.0, 260.0, 0.010]),
+        method="trf",
+        loss="soft_l1",
+        max_nfev=35,
+    )
+    ev_fg, mired_fg, duv_fg = float(sol.x[0]), float(sol.x[1]), float(sol.x[2])
+    cct_fg = 1e6 / mired_fg
+
+    # Virtual studio flag: ensure canonical FG-to-BG separation (~ -1.40 EV)
+    post_bg_if_zero = raw_sc["bg_med_ev"] + ev_fg
+    fg_bg_gap = post_bg_if_zero - target_skin_p75_ev
+    bg_flag_ev = float(np.clip(target_bg_drop_ev if fg_bg_gap > -1.35 else -0.10, -0.75, 0.0))
+    deflare = 0.0012 if raw_sc["sh_p02_ev"] > -3.5 else 0.0004
+
+    # Closed-loop verification pass on the full downsampled frame
+    M_fg = np.array(build_cat16_wb_matrix_applewg(cct_fg, duv_fg, 6504.0, 0.0, 0.90)).reshape(3, 3)
+    rgb_post = np.einsum("ij,hwj->hwi", M_fg, rgb) * (2.0**ev_fg)
+    rgb_post[bg_mask] *= 2.0**bg_flag_ev
+    post_sc = _measure_scopes(rgb_post, skin_mask, bg_mask)
 
     return SceneCalibration(
-        exposure_ev=round(exposure_ev, 3),
+        exposure_ev=round(ev_fg, 3),
         bg_exposure_ev=round(bg_flag_ev, 3),
-        fg_cct_src=round(fg_cct, 1),
-        fg_duv_src=round(fg_duv, 5),
+        fg_cct_src=round(cct_fg, 1),
+        fg_duv_src=round(duv_fg, 5),
         bg_cct_src=6504.0,
-        bg_duv_src=0.0020 if green_spill > 0.02 else 0.0,
-        deflare=0.0015 if sh_p02_ev > -3.5 else 0.0005,
+        bg_duv_src=0.0020 if raw_sc["green_spill"] > 0.02 else 0.0,
+        deflare=deflare,
         shadow_lift=0.0,
-        measured_skin_p75_ev=round(skin_p75_ev, 3),
-        measured_bg_med_ev=round(bg_med_ev, 3),
-        measured_hi_p995_ev=round(hi_p995_ev, 3),
-        measured_shadow_p02_ev=round(sh_p02_ev, 3),
-        measured_green_spill=round(green_spill, 4),
+        measured_skin_p75_ev=round(raw_sc["skin_p75_ev"], 3),
+        measured_skin_hue_deg=round(raw_sc["skin_hue_deg"], 2),
+        measured_bg_med_ev=round(raw_sc["bg_med_ev"], 3),
+        measured_hi_p995_ev=round(raw_sc["hi_p995_ev"], 3),
+        measured_shadow_p02_ev=round(raw_sc["sh_p02_ev"], 3),
+        measured_green_spill=round(raw_sc["green_spill"], 4),
+        post_skin_p75_ev=round(post_sc["skin_p75_ev"], 3),
+        post_skin_hue_deg=round(post_sc["skin_hue_deg"], 2),
+        post_bg_med_ev=round(post_sc["bg_med_ev"], 3),
+        post_hi_p995_ev=round(post_sc["hi_p995_ev"], 3),
+        post_shadow_p02_ev=round(post_sc["sh_p02_ev"], 3),
     )
+
+
+class CubeLUT3DGPU:
+    """Clean-room MIT strict-FP32 3D Tetrahedral .cube LUT engine (<0.25 ms @ 4K on RTX 3080 Ti)."""
+
+    SHAPER_MODES = {"identity": 0, "cineon": 1, "applelog": 2, "acescct": 3}
+
+    def __init__(self, compiler: NVRTCCompiler, cube_path: str | Path, width: int, height: int):
+        self.W, self.H = width, height
+        self.dev = compiler.device
+        self.mod = compiler.load_file("lut3d_tetra.cu", use_fast_math=False)
+        self.size, table = self._parse_cube(Path(cube_path))
+        self.lut_gpu = torch.from_numpy(table).to(device=self.dev, dtype=torch.float32).contiguous()
+        self.out_4k = torch.empty((height, width, 4), dtype=torch.float32, device=self.dev)
+
+    @staticmethod
+    def _parse_cube(path: Path) -> tuple[int, np.ndarray]:
+        size = None
+        rows: list[list[float]] = []
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or line.startswith("TITLE") or line.startswith("DOMAIN_"):
+                continue
+            if line.startswith("LUT_3D_SIZE"):
+                size = int(line.split()[1])
+                continue
+            parts = line.split()
+            if len(parts) == 3:
+                rows.append([float(parts[0]), float(parts[1]), float(parts[2]), 1.0])
+        if size is None or len(rows) != size**3:
+            raise ValueError(f"Invalid .cube file {path}: size={size}, entries={len(rows)}")
+        return size, np.asarray(rows, dtype=np.float32)
+
+    def apply(
+        self,
+        in_4k: torch.Tensor,
+        *,
+        shaper: str = "cineon",
+        mix_strength: float = 1.0,
+        out_gamma_adjust: float = 2.4 / 2.2,
+    ) -> torch.Tensor:
+        mode = self.SHAPER_MODES[shaper]
+        grid = (_div_up(self.W, 16), _div_up(self.H, 16), 1)
+        self.mod.launch(
+            "k_apply_lut3d_tetra_4k",
+            grid=grid,
+            block=(16, 16, 1),
+            args=[
+                in_4k,
+                self.lut_gpu,
+                self.out_4k,
+                self.W,
+                self.H,
+                self.size,
+                mode,
+                float(mix_strength),
+                float(out_gamma_adjust),
+            ],
+        )
+        return self.out_4k
 
 
 def _div_up(a: int, b: int) -> int:

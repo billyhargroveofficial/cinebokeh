@@ -376,7 +376,7 @@ extern "C" __global__ void k_silver_halide_grain_4k(
     float w_luma = sqrtf(fmaxf(1.0f - chroma_mix * chroma_mix, 0.0f));
     float gr = (w_luma * nl + chroma_mix * nr) * 0.85f;
     float gg = (w_luma * nl + chroma_mix * ng) * 1.00f;
-    float gb = (w_luma * nl + chroma_mix * nb) * 1.55f;
+    float gb = (w_luma * nl + chroma_mix * nb) * 1.30f;
 
     float amp = grain_strength * env;
     img_4k[gy * W + gx] = make_float4(

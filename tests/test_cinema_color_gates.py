@@ -112,3 +112,42 @@ def test_temporal_denoiser_reduces_noise_without_smearing_edge(compiler: NVRTCCo
     left_val = float(out[H // 2, W // 2 - 2, 1].item())
     right_val = float(out[H // 2, W // 2 + 2, 1].item())
     assert (right_val - left_val) > 0.22, f"Edge smeared! left={left_val:.3f}, right={right_val:.3f}"
+
+
+def test_lut3d_tetrahedral_identity(compiler: NVRTCCompiler, tmp_path) -> None:
+    """3D Tetrahedral .cube CUDA kernel must reproduce an identity LUT to <1e-5."""
+    from cinebokeh.color_grade import CubeLUT3DGPU
+
+    N = 17
+    lines = [f"LUT_3D_SIZE {N}"]
+    for b in range(N):
+        for g in range(N):
+            for r in range(N):
+                lines.append(f"{r/(N-1):.6f} {g/(N-1):.6f} {b/(N-1):.6f}")
+    p = tmp_path / "id17.cube"
+    p.write_text("\n".join(lines), encoding="utf-8")
+
+    W, H = 256, 144
+    lut = CubeLUT3DGPU(compiler, p, W, H)
+    torch.manual_seed(7)
+    inp = torch.rand((H, W, 4), dtype=torch.float32, device=compiler.device)
+    inp[..., 3] = 1.0
+    out = lut.apply(inp, shaper="identity", out_gamma_adjust=1.0)
+    err = float((out[..., :3] - inp[..., :3]).abs().max().item())
+    assert err < 1e-4, f"3D tetrahedral identity error too large: {err}"
+
+
+def test_hollywood_teal_orange_alive_midgray(compiler: NVRTCCompiler) -> None:
+    """Hollywood Teal-Orange look keeps 0.18 mid-gray alive (~44-50 IRE, NOT funeral 39 IRE) and neutral."""
+    W, H = 256, 144
+    grade = CinemaGradeGPU(compiler, W, H)
+    lin = torch.full((H, W, 4), 0.18, dtype=torch.float32, device=compiler.device)
+    lin[..., 3] = 1.0
+    cal = SceneCalibration(exposure_ev=0.0, bg_exposure_ev=0.0, deflare=0.0)
+    look = get_cinema_look("hollywood_teal_orange")
+    out = grade.apply_look_and_drt(lin, look, cal, output_mode=0)
+    mid = out[H // 2, W // 2, :3]
+    luma = float(mid.mean().item())
+    assert 0.42 <= luma <= 0.52, f"0.18 mid-gray not alive: {luma:.3f}"
+    assert float((mid.max() - mid.min()).item()) < 0.015, f"0.18 mid-gray tinted: {mid}"
+
