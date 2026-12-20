@@ -139,7 +139,7 @@ class CineBokehEngine:
         lin_4k: torch.Tensor,
         out_w: int,
         out_h: int,
-        exposure_scale: float = 1.65,
+        exposure_scale: float = 0.45,
     ) -> torch.Tensor:
         """Fast GPU Linear AppleWG -> display sRGB [0, 1] (3, out_h, out_w) for AI models & QC."""
         out = torch.empty((3, out_h, out_w), dtype=torch.float32, device=self.device)

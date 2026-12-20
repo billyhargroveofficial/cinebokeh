@@ -395,7 +395,7 @@ def _add_optical_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--matte-height", type=int, default=1080)
     p.add_argument("--fg-z-far", type=float, default=1.65)
     p.add_argument("--auto-valley", action="store_true")
-    p.add_argument("--exposure-proxy", type=float, default=1.65)
+    p.add_argument("--exposure-proxy", type=float, default=0.45)
     p.add_argument("--f-stop", type=float, default=None)
     p.add_argument("--focus-dist", type=float, default=None)
     p.add_argument("--max-coc-half", type=float, default=None)

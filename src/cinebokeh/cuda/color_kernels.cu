@@ -162,9 +162,10 @@ extern "C" __global__ void linear_applewg_to_srgb_chw(
     float g = fmaxf(bilerp(c00.y, c10.y, c01.y, c11.y) * exposure_scale, 0.0f);
     float b = fmaxf(bilerp(c00.z, c10.z, c01.z, c11.z) * exposure_scale, 0.0f);
 
-    // Gentle ACES-like highlight rolloff (Reinhard-extended) + sRGB gamma
+    // Filmic ACES-inspired highlight rolloff (Krzysztof Narkowicz fit) + sRGB gamma
     auto to_srgb = [](float v) {
-        float tm = v / (1.0f + 0.45f * v);
+        float a = 2.51f, b = 0.03f, c = 2.43f, d = 0.59f, e = 0.14f;
+        float tm = (v * (a * v + b)) / (v * (c * v + d) + e);
         tm = fminf(fmaxf(tm, 0.0f), 1.0f);
         return (tm <= 0.0031308f) ? (12.92f * tm) : (1.055f * powf(tm, 1.0f / 2.4f) - 0.055f);
     };

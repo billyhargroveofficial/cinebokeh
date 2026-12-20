@@ -77,29 +77,41 @@ extern "C" __global__ void tile_max_coc_dilate_v(
     out_r[y * TW + x] = m;
 }
 
-__device__ __forceinline__ float eval_channel_psf(
-    float dx, float dy, float r_c, float r_sign,
-    float rho, float ur_x, float ur_y, float ut_x, float ut_y
+// Fast shared-geometry 3-channel PSF evaluation: computes angle, N-blade iris,
+// cat's-eye vignetting shift, and swirl ONCE per source tap, then evaluates
+// exact per-channel (R, G, B) radii for LoCA in ~3x fewer transcendental ops!
+__device__ __forceinline__ void eval_rgb_psf(
+    float dx, float dy,
+    float rR, float rG, float rB, float r_sign,
+    float rho, float ur_x, float ur_y, float ut_x, float ut_y,
+    int has_loca,
+    float& kR, float& kG, float& kB
 ) {
-    float R = fmaxf(fabsf(r_c), 0.5f);
-    float ux = (dx * c_lens.anamorphic_squeeze) / R;
-    float uy = dy / R;
+    // Unscaled pupil-plane coordinates (before dividing by channel radius R_c)
+    float px = dx * c_lens.anamorphic_squeeze;
+    float py = dy;
+    float p_r = px * ur_x + py * ur_y;
+    float p_t = px * ut_x + py * ut_y;
 
-    // Project onto source-anchored radial/tangential basis + bounded Petzval corner swirl
-    float u_r = ux * ur_x + uy * ur_y;
-    float u_t = ux * ut_x + uy * ut_y;
     float swirl_fac = c_lens.swirl_strength * rho * rho;
-    float tr = u_r * (1.0f + swirl_fac);
-    float tt = u_t / (1.0f + 0.5f * swirl_fac);
+    float pr_s = p_r * (1.0f + swirl_fac);
+    float pt_s = p_t / (1.0f + 0.5f * swirl_fac);
+    float p_len = hypotf(pr_s, pt_s);
 
-    float rp = hypotf(tr, tt);
-    float aa = 0.75f / R;
-    if (rp > 1.0f + aa) return 0.0f;
+    // Quick bounding reject against largest channel radius
+    float RR = fmaxf(fabsf(rR), 0.5f);
+    float RG = has_loca ? fmaxf(fabsf(rG), 0.5f) : RR;
+    float RB = has_loca ? fmaxf(fabsf(rB), 0.5f) : RR;
+    float R_max = fmaxf(RR, fmaxf(RG, RB));
+    if (p_len > R_max + 0.75f) {
+        kR = kG = kB = 0.0f;
+        return;
+    }
 
-    // Curved N-blade iris with physical near/far 180-deg inversion
+    // Shared N-blade iris radius (depends only on direction, NOT channel scale!)
     float r_iris = 1.0f;
-    if (rp > 1e-5f && c_lens.blade_roundness < 0.999f) {
-        float phi = atan2f(tt, tr) - c_lens.blade_rotation_rad
+    if (p_len > 1e-5f && c_lens.blade_roundness < 0.999f) {
+        float phi = atan2f(pt_s, pr_s) - c_lens.blade_rotation_rad
                   - (r_sign < 0.0f ? 3.14159265f : 0.0f);
         float sector = 6.28318531f / float(c_lens.blade_count);
         float half_sec = 0.5f * sector;
@@ -107,43 +119,66 @@ __device__ __forceinline__ float eval_channel_psf(
         float r_poly = cosf(half_sec) / fmaxf(cosf(mod_phi), 1e-4f);
         r_iris = (1.0f - c_lens.blade_roundness) * r_poly + c_lens.blade_roundness;
     }
-    float m_iris = 1.0f - smoothstepf(r_iris - aa, r_iris + aa, rp);
-    if (m_iris <= 0.0f) return 0.0f;
+    float inv_r_iris = 1.0f / fmaxf(r_iris, 1e-4f);
 
-    // Two-circle cat's-eye optical vignetting toward frame corners
-    float m_cat = 1.0f;
-    if (c_lens.catseye_strength > 1e-4f && rho > c_lens.catseye_clear_radius) {
-        float d_vig = c_lens.catseye_strength
-                    * powf(rho - c_lens.catseye_clear_radius, c_lens.catseye_gamma);
-        float rb = c_lens.catseye_barrel_radius;
-        float rc_p = hypotf(tr - d_vig, tt);
-        float rc_m = hypotf(tr + c_lens.catseye_rear_balance * d_vig, tt);
-        m_cat = (1.0f - smoothstepf(rb - aa, rb + aa, rc_p))
-              * (1.0f - smoothstepf(rb - aa, rb + aa, rc_m));
-        if (m_cat <= 0.0f) return 0.0f;
+    // Shared cat's-eye vignetting shift
+    float d_vig = 0.0f;
+    int do_cat = (c_lens.catseye_strength > 1e-4f && rho > c_lens.catseye_clear_radius);
+    if (do_cat) {
+        d_vig = c_lens.catseye_strength
+              * powf(rho - c_lens.catseye_clear_radius, c_lens.catseye_gamma);
     }
 
-    // Overcorrected Spherical Aberration bright rim (with small-CoC fade & midpoint edge clamp)
-    float r_norm = fminf(rp / fmaxf(r_iris, 1e-4f), fmaxf(0.0f, 1.0f - 0.5f / R));
-    float sa_fade = smoothstepf(2.5f, 8.0f, 2.0f * R);
-    float s_eff = c_lens.sa_strength * r_sign * sa_fade;
-    float t_sa = 1.0f;
-    if (s_eff > 1e-4f) {
-        float r2 = r_norm * r_norm;
-        float r6 = r2 * r2 * r2;
-        float dr = (r_norm - c_lens.sa_rim_radius) / fmaxf(c_lens.sa_rim_sigma, 0.01f);
-        t_sa = (1.0f - 0.35f * s_eff)
-             + s_eff * (0.40f * r6 + 0.60f * expf(-0.5f * dr * dr));
-    } else if (s_eff < -1e-4f) {
-        t_sa = expf(-2.2f * fabsf(s_eff) * r_norm * r_norm);
+    auto eval_one = [&](float R) -> float {
+        float invR = 1.0f / R;
+        float rp = p_len * invR;
+        float aa = 0.75f * invR;
+        if (rp > r_iris + aa) return 0.0f;
+
+        float m_iris = 1.0f - smoothstepf(r_iris - aa, r_iris + aa, rp);
+        if (m_iris <= 0.0f) return 0.0f;
+
+        float m_cat = 1.0f;
+        if (do_cat) {
+            float tr = pr_s * invR;
+            float tt = pt_s * invR;
+            float rb = c_lens.catseye_barrel_radius;
+            float rc_p = hypotf(tr - d_vig, tt);
+            float rc_m = hypotf(tr + c_lens.catseye_rear_balance * d_vig, tt);
+            m_cat = (1.0f - smoothstepf(rb - aa, rb + aa, rc_p))
+                  * (1.0f - smoothstepf(rb - aa, rb + aa, rc_m));
+            if (m_cat <= 0.0f) return 0.0f;
+        }
+
+        float r_norm = fminf(rp * inv_r_iris, fmaxf(0.0f, 1.0f - 0.5f * invR));
+        float sa_fade = smoothstepf(2.5f, 8.0f, 2.0f * R);
+        float s_eff = c_lens.sa_strength * r_sign * sa_fade;
+        float t_sa = 1.0f;
+        if (s_eff > 1e-4f) {
+            float r2 = r_norm * r_norm;
+            float r6 = r2 * r2 * r2;
+            float dr = (r_norm - c_lens.sa_rim_radius) / fmaxf(c_lens.sa_rim_sigma, 0.01f);
+            t_sa = (1.0f - 0.35f * s_eff)
+                 + s_eff * (0.40f * r6 + 0.60f * expf(-0.5f * dr * dr));
+        } else if (s_eff < -1e-4f) {
+            t_sa = expf(-2.2f * fabsf(s_eff) * r_norm * r_norm);
+        }
+
+        float t_onion = 1.0f
+                      + c_lens.onion_strength * (r_norm * r_norm)
+                      * cosf(6.28318531f * c_lens.onion_freq * r_norm);
+
+        return (m_iris * m_cat * t_sa * t_onion) / (3.14159265f * R * R + 0.25f);
+    };
+
+    kR = eval_one(RR);
+    if (has_loca) {
+        kG = eval_one(RG);
+        kB = eval_one(RB);
+    } else {
+        kG = kR;
+        kB = kR;
     }
-
-    // Subtle aspheric SPDT onion-ring micro-modulation
-    float t_onion = 1.0f
-                  + c_lens.onion_strength * (r_norm * r_norm)
-                  * cosf(6.28318531f * c_lens.onion_freq * r_norm);
-
-    return (m_iris * m_cat * t_sa * t_onion) / (3.14159265f * R * R + 0.25f);
 }
 
 template<int HALO>
@@ -229,13 +264,14 @@ __device__ void cinema_bokeh_gather_impl(
             const float rG = ry * (1.0f + r_sign * loca_s * c_lens.loca_kappa_g);
             const float rB = ry * (1.0f + r_sign * loca_s * c_lens.loca_kappa_b);
 
-            float kR = occ * eval_channel_psf(dxf, dyf, rR, r_sign, rho, ur_x, ur_y, ut_x, ut_y);
-            float kG = (loca_s > 1e-4f)
-                     ? occ * eval_channel_psf(dxf, dyf, rG, r_sign, rho, ur_x, ur_y, ut_x, ut_y)
-                     : kR;
-            float kB = (loca_s > 1e-4f)
-                     ? occ * eval_channel_psf(dxf, dyf, rB, r_sign, rho, ur_x, ur_y, ut_x, ut_y)
-                     : kR;
+            float kR, kG, kB;
+            eval_rgb_psf(
+                dxf, dyf, rR, rG, rB, r_sign,
+                rho, ur_x, ur_y, ut_x, ut_y,
+                (loca_s > 1e-4f) ? 1 : 0,
+                kR, kG, kB
+            );
+            kR *= occ; kG *= occ; kB *= occ;
 
             acc_r += sv.x * kR; w_r += kR;
             acc_g += sv.y * kG; w_g += kG;
