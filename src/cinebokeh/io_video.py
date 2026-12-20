@@ -159,7 +159,7 @@ class YUV422P10Reader:
 
 
 class ProRes422HQWriter:
-    """Streams raw yuv422p10le frames to Apple ProRes 422 HQ MOV and injects Apple Log 2 `logs` atom."""
+    """Streams raw yuv422p10le frames to Apple ProRes 422 HQ MOV (Apple Log 2 or Rec.709 1-1-1)."""
 
     def __init__(
         self,
@@ -170,13 +170,19 @@ class ProRes422HQWriter:
         timecode: str | None = None,
         encoder: str = "prores_aw",
         inject_apple_log2_atom: bool = True,
+        color_mode: str = "apple_log2",  # "apple_log2" or "rec709"
     ):
         self.out_path = Path(out_path)
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
         self.width = width
         self.height = height
         self.frame_bytes = frame_byte_size_yuv422p10le(width, height)
-        self.inject_apple_log2_atom = inject_apple_log2_atom
+        self.inject_apple_log2_atom = inject_apple_log2_atom and (color_mode == "apple_log2")
+
+        if color_mode == "rec709":
+            cs, cp, ct = "bt709", "bt709", "bt709"
+        else:
+            cs, cp, ct = "bt2020nc", "unknown", "unknown"
 
         cmd = [
             "ffmpeg",
@@ -195,11 +201,11 @@ class ProRes422HQWriter:
             "-color_range",
             "tv",
             "-colorspace",
-            "bt2020nc",
+            cs,
             "-color_primaries",
-            "unknown",
+            cp,
             "-color_trc",
-            "unknown",
+            ct,
             "-i",
             "pipe:0",
             "-c:v",
@@ -213,11 +219,11 @@ class ProRes422HQWriter:
             "-color_range",
             "tv",
             "-colorspace",
-            "bt2020nc",
+            cs,
             "-color_primaries",
-            "unknown",
+            cp,
             "-color_trc",
-            "unknown",
+            ct,
             "-movflags",
             "+write_colr",
             "-metadata",

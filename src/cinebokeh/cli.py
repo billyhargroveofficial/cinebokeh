@@ -11,6 +11,15 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw
 
+from .color_grade import (
+    CINEMA_LOOKS,
+    CinemaGradeGPU,
+    FilmOpticsGPU,
+    SceneCalibration,
+    TemporalDenoiserGPU,
+    analyze_linear_frame_calibration,
+    get_cinema_look,
+)
 from .depth import DepthPro2Streamer
 from .engine import CineBokehEngine
 from .io_video import (
@@ -386,6 +395,316 @@ def cmd_batch_edl(args: argparse.Namespace) -> None:
         cmd_video(sub_args)
 
 
+def _disp4k_to_u8(disp_4k: torch.Tensor) -> np.ndarray:
+    arr = (disp_4k[..., :3].clamp(0.0, 1.0).detach().cpu().numpy() * 255.0 + 0.5).astype(np.uint8)
+    return arr
+
+
+def cmd_calibrate(args: argparse.Namespace) -> None:
+    """Measure key-skin linear stops, BG stop contrast, highlight headroom & green spill."""
+    meta = probe_video(args.input)
+    W, H = meta.width, meta.height
+    n_u16 = frame_byte_size_yuv422p10le(W, H) // 2
+
+    engine = CineBokehEngine(W, H)
+    host_in = torch.empty((n_u16,), dtype=torch.uint16, pin_memory=True)
+    gpu_in = torch.empty((n_u16,), dtype=torch.uint16, device=engine.device)
+
+    with YUV422P10Reader(args.input, W, H, fps=meta.fps, start_sec=args.start, num_frames=1) as rdr:
+        if not rdr.read_into(host_in):
+            raise RuntimeError("Could not read calibration frame.")
+
+    gpu_in.copy_(host_in, non_blocking=False)
+    y_in, u_in, v_in = split_yuv422p10le_gpu(gpu_in, W, H)
+    lin = engine.decode_yuv422p10_to_linear(y_in, u_in, v_in).clone()
+
+    srgb_720 = engine.make_srgb_preview_chw(lin, 1280, 720, exposure_scale=args.exposure_proxy)
+    depth_model = DepthPro2Streamer(
+        preset=args.depth_model, f_px_ref=args.f_px_ref, infer_size=(720, 1280), window=8, device=engine.device
+    )
+    _, depth_m = depth_model.step_rgb01(srgb_720)
+    fb = DepthThresholdFallbackMatte(z_far_m=args.fg_z_far)
+    alpha = fb.from_depth(depth_m, (720, 1280))
+
+    cal = analyze_linear_frame_calibration(
+        lin, alpha, target_skin_p75_ev=args.target_skin_ev, target_bg_drop_ev=args.bg_flag_ev
+    )
+    print(json.dumps(cal.__dict__, indent=2))
+    if args.out_json:
+        cal.to_json(args.out_json)
+        print(f"[cinebokeh] saved scene calibration -> {args.out_json}")
+
+
+def cmd_look_frame(args: argparse.Namespace) -> None:
+    """Render 1 native 4K frame through Calibration -> billy_f28 Bokeh -> BPM+Halation -> Film Look -> 35mm Grain."""
+    meta = probe_video(args.input)
+    W, H = meta.width, meta.height
+    n_u16 = frame_byte_size_yuv422p10le(W, H) // 2
+
+    engine = CineBokehEngine(W, H)
+    grade = CinemaGradeGPU(engine.compiler, W, H)
+    optics = FilmOpticsGPU(engine.compiler, W, H)
+
+    host_in = torch.empty((n_u16,), dtype=torch.uint16, pin_memory=True)
+    gpu_in = torch.empty((n_u16,), dtype=torch.uint16, device=engine.device)
+    with YUV422P10Reader(args.input, W, H, fps=meta.fps, start_sec=args.start, num_frames=1) as rdr:
+        assert rdr.read_into(host_in), "Failed to read frame"
+
+    gpu_in.copy_(host_in, non_blocking=False)
+    y_in, u_in, v_in = split_yuv422p10le_gpu(gpu_in, W, H)
+    lin_raw = engine.decode_yuv422p10_to_linear(y_in, u_in, v_in).clone()
+
+    srgb_720 = engine.make_srgb_preview_chw(lin_raw, 1280, 720, exposure_scale=args.exposure_proxy)
+    matte_h = args.matte_height
+    matte_w = int(round(matte_h * W / H))
+    srgb_matte = engine.make_srgb_preview_chw(lin_raw, matte_w, matte_h, exposure_scale=args.exposure_proxy)
+
+    depth_model = DepthPro2Streamer(
+        preset=args.depth_model, f_px_ref=args.f_px_ref, infer_size=(720, 1280), window=8, device=engine.device
+    )
+    inv_depth_m, depth_m = depth_model.step_rgb01(srgb_720)
+    m0 = seed_m0_from_depth(depth_m, (matte_h, matte_w), z_far_m=args.fg_z_far, auto_valley=args.auto_valley)
+    matte_model = MatAnyoneEStreamer(device=engine.device, max_internal_size=-1)
+    alpha = matte_model.seed_first_frame(srgb_matte, m0, n_warmup=10)
+    alpha_4k = torch.nn.functional.interpolate(
+        alpha[None, None].float(), size=(H, W), mode="bilinear", align_corners=False
+    )[0, 0].contiguous()
+
+    cal = (
+        SceneCalibration.from_json(args.calibration)
+        if args.calibration
+        else analyze_linear_frame_calibration(
+            lin_raw, alpha, target_skin_p75_ev=args.target_skin_ev, target_bg_drop_ev=args.bg_flag_ev
+        )
+    )
+    print(f"[cinebokeh] SceneCalibration: {cal}")
+
+    bokeh_preset = _apply_preset_overrides(get_preset(args.preset), args).with_overrides(grain_amount=0.0)
+    looks = [x.strip() for x in (args.looks or "kodak_500t_2383,red_commercial,moody_emerald_3513").split(",")]
+    qc_dir = Path(args.qc_dir)
+    qc_dir.mkdir(parents=True, exist_ok=True)
+    cal.to_json(qc_dir / "scene_calibration.json")
+
+    # Neutral AgX raw baseline (0 EV, no look, no bokeh) for honest Before/After
+    neutral_cal = SceneCalibration(exposure_ev=0.0, bg_exposure_ev=0.0, deflare=0.0)
+    neutral_look = get_cinema_look("red_commercial")
+    neutral_look = type(neutral_look)(
+        name="raw_ungraded",
+        description="Raw ungraded",
+        contrast=1.0,
+        sub_gamma_all=1.0,
+        sub_density_mix=0.0,
+        tetra_dhue_deg=(0.0,) * 7,
+        tetra_sat=(1.0,) * 7,
+        tetra_ev=(0.0,) * 7,
+        split_strength=0.0,
+        mtf_softness=0.0,
+        bpm_strength=0.0,
+        hal_r=0.0,
+        hal_g=0.0,
+        grain_strength=0.0,
+    )
+    raw_disp = grade.apply_look_and_drt(lin_raw, neutral_look, neutral_cal, output_mode=0).clone()
+    raw_u8 = _disp4k_to_u8(raw_disp)
+
+    rendered_map: dict[str, np.ndarray] = {}
+    for lname in looks:
+        look = get_cinema_look(lname)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        lin_cal = grade.apply_pre_exposure_wb(lin_raw, alpha_4k, look, cal)
+        lin_bk = engine.process_linear_frame(lin_cal, inv_depth_m, alpha, bokeh_preset, frame_index=0)
+        lin_opt = optics.apply_bloom_halation_mtf(lin_bk, look)
+        disp = grade.apply_look_and_drt(lin_opt, look, cal, output_mode=0)
+        disp = optics.apply_silver_halide_grain(disp, look, frame_index=0)
+        torch.cuda.synchronize()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"[cinebokeh] look={lname:20s} full_gpu_pipeline={dt_ms:6.2f} ms ({1000.0/dt_ms:5.1f} fps)")
+        rendered_map[lname] = _disp4k_to_u8(disp)
+
+    alpha_u8 = (alpha.clamp(0.0, 1.0).detach().cpu().numpy() * 255.0 + 0.5).astype(np.uint8)
+    iz = inv_depth_m.detach().cpu().numpy()
+    p99 = max(float(np.percentile(iz, 99.5)), 1e-4)
+    inv_u8 = (np.clip(iz / p99, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    _save_single_frame_qc(qc_dir, raw_u8, rendered_map, alpha_u8, inv_u8)
+
+    # Also build 2x2 full-frame look comparison board
+    tw, th, hh = 1280, 720, 40
+    board = Image.new("RGB", (tw * 2, (th + hh) * 2), (16, 16, 20))
+    draw = ImageDraw.Draw(board)
+    entries = [("RAW UNGRADED (AgX Neutral)", raw_u8)] + [(f"LOOK: {k} + {args.preset}", rendered_map[k]) for k in looks[:3]]
+    for idx, (lbl, im_arr) in enumerate(entries):
+        r, c = divmod(idx, 2)
+        im = Image.fromarray(im_arr).resize((tw, th), Image.Resampling.LANCZOS)
+        board.paste(im, (c * tw, r * (th + hh) + hh))
+        draw.text((c * tw + 16, r * (th + hh) + 10), lbl, fill=(140, 255, 190) if idx == 1 else (240, 240, 245))
+    board.save(qc_dir / "CINEMA_LOOKS_2x2.jpg", quality=94)
+    print(f"[cinebokeh] saved CINEMA_LOOKS_2x2.jpg & 200% crops to {qc_dir}")
+
+
+def cmd_cinema(args: argparse.Namespace) -> None:
+    """Full end-to-end streaming 4K Cinema Pipeline:
+    Decode Apple Log 2 -> 5-Frame Temporal Denoiser -> Auto-Calibrated Exposure/CAT16/Flag
+    -> RED Bokeh (billy_f28) -> Black Pro-Mist + Micro-MTF + Linear Halation
+    -> Subtractive Film + 7-Node Smooth Tetra + AgX DRT -> 35mm Silver-Halide Grain -> ProRes HQ + MP4!
+    """
+    meta = probe_video(args.input)
+    W, H = meta.width, meta.height
+    n_u16 = frame_byte_size_yuv422p10le(W, H) // 2
+
+    engine = CineBokehEngine(W, H)
+    denoiser = TemporalDenoiserGPU(engine.compiler, W, H) if not args.no_denoise else None
+    grade = CinemaGradeGPU(engine.compiler, W, H)
+    optics = FilmOpticsGPU(engine.compiler, W, H)
+
+    bokeh_preset = _apply_preset_overrides(get_preset(args.preset), args).with_overrides(grain_amount=0.0)
+    look = get_cinema_look(args.look)
+
+    depth_model = DepthPro2Streamer(
+        preset=args.depth_model, f_px_ref=args.f_px_ref, infer_size=(720, 1280), window=args.depth_window, device=engine.device
+    )
+    matte_h = args.matte_height
+    matte_w = int(round(matte_h * W / H))
+    matte_model = MatAnyoneEStreamer(device=engine.device, max_internal_size=-1)
+
+    host_in = torch.empty((n_u16,), dtype=torch.uint16, pin_memory=True)
+    host_out = torch.empty((n_u16,), dtype=torch.uint16, pin_memory=True)
+    gpu_in = torch.empty((n_u16,), dtype=torch.uint16, device=engine.device)
+    gpu_out = torch.empty((n_u16,), dtype=torch.uint16, device=engine.device)
+
+    tc = offset_timecode(meta.timecode, args.start or 0.0, int(round(meta.fps)))
+    preview_writer = (
+        H264PreviewWriter(args.preview_mp4, width=1920, height=1080, fps=meta.fps) if args.preview_mp4 else None
+    )
+
+    cal: SceneCalibration | None = SceneCalibration.from_json(args.calibration) if args.calibration else None
+    cached_inv_depth = None
+    torch.cuda.reset_peak_memory_stats(engine.device)
+    t_start = time.perf_counter()
+
+    # Maintain a sliding 5-frame slot queue for bidirectional [t-2..t+2] temporal denoising (zero dropped frames)
+    slot_queue: list[tuple[int, int]] = []  # list of (frame_idx, ring_slot)
+    frames_read = 0
+    frames_written = 0
+
+    def _emit_frame(fidx: int, lin_clean: torch.Tensor, wrt: ProRes422HQWriter) -> None:
+        nonlocal cal, cached_inv_depth, frames_written
+        srgb_matte = engine.make_srgb_preview_chw(lin_clean, matte_w, matte_h, exposure_scale=args.exposure_proxy)
+
+        need_depth = (not args.static_bg_depth) or (fidx == 0)
+        if need_depth:
+            srgb_720 = engine.make_srgb_preview_chw(lin_clean, 1280, 720, exposure_scale=args.exposure_proxy)
+            inv_depth_m, depth_m = depth_model.step_rgb01(srgb_720)
+            if args.static_bg_depth:
+                cached_inv_depth = inv_depth_m.clone()
+        else:
+            inv_depth_m = cached_inv_depth
+
+        if fidx == 0:
+            m0 = seed_m0_from_depth(depth_m, (matte_h, matte_w), z_far_m=args.fg_z_far, auto_valley=args.auto_valley)
+            alpha = matte_model.seed_first_frame(srgb_matte, m0, n_warmup=10)
+            if cal is None:
+                cal = analyze_linear_frame_calibration(
+                    lin_clean, alpha, target_skin_p75_ev=args.target_skin_ev, target_bg_drop_ev=args.bg_flag_ev
+                )
+                print(f"[cinebokeh] Auto-Calibrated Scene: {cal}")
+        else:
+            alpha = matte_model.step(srgb_matte)
+
+        alpha_4k = torch.nn.functional.interpolate(
+            alpha[None, None].float(), size=(H, W), mode="bilinear", align_corners=False
+        )[0, 0].contiguous()
+
+        lin_cal = grade.apply_pre_exposure_wb(lin_clean, alpha_4k, look, cal)
+        lin_bk = engine.process_linear_frame(lin_cal, inv_depth_m, alpha, bokeh_preset, frame_index=fidx)
+        lin_opt = optics.apply_bloom_halation_mtf(lin_bk, look)
+        disp = grade.apply_look_and_drt(lin_opt, look, cal, output_mode=0)
+        disp = optics.apply_silver_halide_grain(disp, look, frame_index=fidx)
+
+        y_o, u_o, v_o = split_yuv422p10le_gpu(gpu_out, W, H)
+        grade.encode_display_rec709_to_yuv422p10(disp, y_o, u_o, v_o)
+        host_out.copy_(gpu_out, non_blocking=False)
+        wrt.write(host_out)
+
+        if preview_writer is not None:
+            prev_chw = torch.nn.functional.interpolate(
+                disp[..., :3].permute(2, 0, 1).unsqueeze(0), size=(1080, 1920), mode="bilinear", align_corners=False
+            )[0]
+            preview_writer.write_rgb24(_chw01_to_u8(prev_chw))
+
+        frames_written += 1
+        if frames_written % 25 == 0 or (args.frames and frames_written == args.frames):
+            el = time.perf_counter() - t_start
+            peak_gb = torch.cuda.max_memory_allocated(engine.device) / (1024**3)
+            print(
+                f"[cinebokeh cinema] frame {frames_written}/{args.frames or '?'} | "
+                f"{frames_written / max(el, 1e-6):.2f} fps | peak VRAM {peak_gb:.2f} GiB"
+            )
+
+    with (
+        YUV422P10Reader(args.input, W, H, fps=meta.fps, start_sec=args.start, num_frames=args.frames) as rdr,
+        ProRes422HQWriter(
+            args.out, W, H, fps=meta.fps, timecode=tc, encoder=args.encoder, color_mode="rec709"
+        ) as wrt,
+    ):
+        if denoiser is None:
+            while rdr.read_into(host_in):
+                gpu_in.copy_(host_in, non_blocking=True)
+                y_i, u_i, v_i = split_yuv422p10le_gpu(gpu_in, W, H)
+                lin = engine.decode_yuv422p10_to_linear(y_i, u_i, v_i)
+                _emit_frame(frames_read, lin, wrt)
+                frames_read += 1
+        else:
+            # Bidirectional 5-frame sliding window [t-2..t+2] with 2-frame lookahead
+            while rdr.read_into(host_in):
+                gpu_in.copy_(host_in, non_blocking=True)
+                y_i, u_i, v_i = split_yuv422p10le_gpu(gpu_in, W, H)
+                lin = engine.decode_yuv422p10_to_linear(y_i, u_i, v_i)
+                slot = denoiser.push_frame(lin)
+                slot_queue.append((frames_read, slot))
+                frames_read += 1
+
+                # Once we have >= 3 frames buffered (lookahead of 2 for frame 0), emit oldest ready frame
+                if len(slot_queue) >= 3 and frames_written < frames_read - 2:
+                    # Emit target frame = frames_written
+                    target_pos = next(i for i, (fi, _) in enumerate(slot_queue) if fi == frames_written)
+                    ref_fidx, ref_slot = slot_queue[target_pos]
+                    nbrs = [s for i, (_, s) in enumerate(slot_queue) if i != target_pos]
+                    lin_clean = denoiser.denoise_slot(
+                        ref_slot,
+                        nbrs,
+                        h_y=look.denoise_luma,
+                        h_c=look.denoise_chroma,
+                        motion_thresh=look.denoise_motion_thresh,
+                    )
+                    _emit_frame(ref_fidx, lin_clean, wrt)
+                    if len(slot_queue) == 5:
+                        slot_queue.pop(0)
+
+            # Flush remaining tail frames (last 2 frames use available backward neighbors)
+            while frames_written < frames_read:
+                target_pos = next(i for i, (fi, _) in enumerate(slot_queue) if fi == frames_written)
+                ref_fidx, ref_slot = slot_queue[target_pos]
+                nbrs = [s for i, (_, s) in enumerate(slot_queue) if i != target_pos]
+                lin_clean = denoiser.denoise_slot(
+                    ref_slot,
+                    nbrs,
+                    h_y=look.denoise_luma,
+                    h_c=look.denoise_chroma,
+                    motion_thresh=look.denoise_motion_thresh,
+                )
+                _emit_frame(ref_fidx, lin_clean, wrt)
+
+    if preview_writer is not None:
+        preview_writer.close()
+    total_s = time.perf_counter() - t_start
+    peak_gb = torch.cuda.max_memory_allocated(engine.device) / (1024**3)
+    print(
+        f"[cinebokeh cinema] DONE: {frames_written} frames in {total_s:.2f}s "
+        f"({frames_written / max(total_s, 1e-6):.2f} fps) | peak VRAM {peak_gb:.2f} GiB -> {args.out}"
+    )
+
+
 def _add_optical_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--preset", default="modern_red", choices=list(PRESETS.keys()))
     p.add_argument("--depth-model", default="depthpro2-b", choices=["depthpro2-s", "depthpro2-b", "depthpro2-l"])
@@ -447,6 +766,42 @@ def main() -> None:
     p_r.add_argument("--start", type=float, default=0.0)
     p_r.add_argument("--out", default=None)
     p_r.set_defaults(func=cmd_verify_roundtrip)
+
+    p_c = sub.add_parser("calibrate", help="Auto-measure photometric skin stops, BG contrast & green spill")
+    p_c.add_argument("input")
+    p_c.add_argument("--start", type=float, default=0.0)
+    p_c.add_argument("--out-json", default=None)
+    p_c.add_argument("--target-skin-ev", type=float, default=0.80)
+    p_c.add_argument("--bg-flag-ev", type=float, default=-0.40)
+    _add_optical_args(p_c)
+    p_c.set_defaults(func=cmd_calibrate)
+
+    p_lf = sub.add_parser("look-frame", help="Render 1 native 4K frame across 3 cinema looks + 200% QC crops")
+    p_lf.add_argument("input")
+    p_lf.add_argument("--start", type=float, default=0.0)
+    p_lf.add_argument("--looks", default="kodak_500t_2383,red_commercial,moody_emerald_3513")
+    p_lf.add_argument("--calibration", default=None, help="Optional scene_calibration.json path")
+    p_lf.add_argument("--target-skin-ev", type=float, default=0.80)
+    p_lf.add_argument("--bg-flag-ev", type=float, default=-0.40)
+    p_lf.add_argument("--qc-dir", required=True)
+    _add_optical_args(p_lf)
+    p_lf.set_defaults(func=cmd_look_frame)
+
+    p_cin = sub.add_parser("cinema", help="Full streaming 4K Cinema Pipeline: Temporal Denoise -> Calibrate -> Bokeh -> BPM+Halation -> Film Look -> 35mm Grain")
+    p_cin.add_argument("input")
+    p_cin.add_argument("--start", type=float, default=0.0)
+    p_cin.add_argument("--frames", type=int, default=None)
+    p_cin.add_argument("--look", default="kodak_500t_2383", choices=list(CINEMA_LOOKS.keys()))
+    p_cin.add_argument("--calibration", default=None)
+    p_cin.add_argument("--target-skin-ev", type=float, default=0.80)
+    p_cin.add_argument("--bg-flag-ev", type=float, default=-0.40)
+    p_cin.add_argument("--no-denoise", action="store_true")
+    p_cin.add_argument("--static-bg-depth", action="store_true")
+    p_cin.add_argument("--encoder", default="prores_aw", choices=["prores_aw", "prores_ks"])
+    p_cin.add_argument("--out", required=True)
+    p_cin.add_argument("--preview-mp4", default=None)
+    _add_optical_args(p_cin)
+    p_cin.set_defaults(func=cmd_cinema)
 
     args = ap.parse_args()
     args.func(args)
