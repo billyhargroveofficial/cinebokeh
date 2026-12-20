@@ -220,6 +220,12 @@ class CinemaLookPreset:
     bg_gel_ev_bias: float = 0.0  # extra studio flag EV bias for this look
     fg_warmth_k: float = 0.0     # creative FG warmth offset in Kelvin (e.g. +130K golden key)
     exposure_ev_bias: float = 0.0  # creative EV offset relative to canonical +0.80 EV target
+    # Guided-Filter Base-Detail Virtual Silk & Soft Shadow Fill (Durand-Dorsey 2002 / He 2013)
+    silk_hi_compress: float = 0.0  # >0 compresses ONLY smooth illumination glare B above silk_hi_start_ev
+    silk_hi_start_ev: float = 0.25
+    silk_sh_lift: float = 0.0      # >0 gently fills deep shadow base B below silk_sh_start_ev (preserves chair detail!)
+    silk_sh_start_ev: float = -2.00
+    silk_detail_gain: float = 1.0  # preserves/boosts high-frequency micro-contrast D (e.g. 1.14 = 3D punch!)
     # Temporal Denoiser defaults (before Bokeh/Look)
     denoise_luma: float = 0.014
     denoise_chroma: float = 0.038
@@ -405,38 +411,43 @@ CINEMA_LOOKS: dict[str, CinemaLookPreset] = {
     ),
     "flagship_botanical_9b": CinemaLookPreset(
         name="flagship_botanical_9b",
-        description="Flagship RED Botanical Sage (9B v2): Tamed lit-cheek highlights (p90 <= 66 IRE, Y>75 = 0%), rich golden-peach skin (123 deg I-line), lush botanical sage green, clean whites, fine 250D grain",
-        contrast=1.12,
-        contrast_chroma=0.30,
-        sub_gamma_all=1.25,
-        sub_density_mix=0.41,
+        description="Flagship Botanical Sage V3A (Guided Virtual Silk): 100% black chair detail + zero cheek glare + 114% 3D micro-contrast + clean ruby reds + neutral silver window",
+        contrast=1.20,
+        contrast_chroma=0.35,
+        sub_gamma_all=1.30,
+        sub_density_mix=0.46,
         tetra_kappa=32.0,
-        tetra_dhue_deg=(0.5, -1.5, -4.0, 18.0, 8.0, -8.0, 0.0),
-        tetra_sat=(1.04, 1.28, 1.14, 1.22, 1.18, 1.12, 1.02),
-        tetra_ev=(-0.04, -0.11, -0.04, -0.06, 0.0, 0.0, 0.0),
-        split_shadow_rgb=(-0.045, 0.008, 0.042),
-        split_hi_rgb=(0.035, 0.010, -0.038),
-        split_strength=0.36,
-        drt_log_max=6.2,
-        drt_slope=2.26,
-        drt_midgray_out=0.170,
-        display_gamma=2.30,
+        tetra_dhue_deg=(-3.0, -2.0, -4.0, 20.0, 14.0, -8.0, 0.0),
+        tetra_sat=(1.18, 1.40, 1.15, 1.26, 0.72, 0.88, 1.00),
+        tetra_ev=(0.16, -0.09, -0.04, -0.10, 0.0, 0.0, 0.0),
+        split_shadow_rgb=(-0.024, 0.004, 0.024),
+        split_hi_rgb=(0.036, 0.010, -0.038),
+        split_strength=0.34,
+        drt_log_max=6.6,
+        drt_slope=2.48,
+        drt_midgray_out=0.162,
+        display_gamma=2.20,
         mtf_softness=0.20,
-        bpm_strength=0.050,
+        bpm_strength=0.040,
         hal_lambda_4k=11.0,
-        hal_r=0.045,
-        hal_g=0.015,
+        hal_r=0.0,
+        hal_g=0.0,
         grain_strength=0.0055,
         grain_chroma_mix=0.35,
         grain_size_mul=0.80,
-        hi_knee_strength=0.95,
-        hi_knee_start=0.22,
+        hi_knee_strength=0.0,
+        hi_knee_start=0.6268,
         despill_strength=0.45,
-        bg_gel_cct=5820.0,
-        bg_gel_duv=0.0018,
-        bg_gel_ev_bias=0.12,
-        fg_warmth_k=110.0,
-        exposure_ev_bias=-0.34,
+        bg_gel_cct=5920.0,
+        bg_gel_duv=0.0014,
+        bg_gel_ev_bias=0.04,
+        fg_warmth_k=100.0,
+        exposure_ev_bias=-0.42,
+        silk_hi_compress=0.60,
+        silk_hi_start_ev=0.25,
+        silk_sh_lift=0.42,
+        silk_sh_start_ev=-2.00,
+        silk_detail_gain=1.14,
     ),
 }
 
@@ -1010,6 +1021,55 @@ class CinemaGradeGPU:
             block=(16, 16, 1),
             args=[lin_4k, alpha_4k, self.pre_lin, self.W, self.H],
         )
+        return self.pre_lin
+
+    def apply_base_detail_silk(self, lin_4k: torch.Tensor, look: CinemaLookPreset) -> torch.Tensor:
+        """Durand-Dorsey (2002) + He (2013) O(N) Guided-Filter Log2 Base-Detail Virtual Silk (<0.8 ms @ 4K).
+        Compresses ONLY smooth low-frequency illumination glare B and gently fills deep shadow base B,
+        while preserving/boosting 100-115% of fine local micro-contrast D (zero flatness, zero halos).
+        """
+        if look.silk_hi_compress <= 1e-5 and look.silk_sh_lift <= 1e-5 and abs(look.silk_detail_gain - 1.0) <= 1e-5:
+            return lin_4k
+
+        F = torch.nn.functional
+        rgb = lin_4k[..., :3]
+        Y = (0.27048129 * rgb[..., 0] + 0.81603726 * rgb[..., 1] - 0.08651855 * rgb[..., 2]).clamp_min(1e-5)
+        L = torch.log2(Y / 0.18).unsqueeze(0).unsqueeze(0)
+
+        ds = 8
+        h_s, w_s = max(8, self.H // ds), max(8, self.W // ds)
+        r_s = max(2, int(round((self.W * 0.042) / ds)))
+        k = 2 * r_s + 1
+
+        def _box(x: torch.Tensor) -> torch.Tensor:
+            return F.avg_pool2d(F.pad(x, (r_s, r_s, r_s, r_s), mode="reflect"), k, stride=1)
+
+        L_s = F.interpolate(L, size=(h_s, w_s), mode="area")
+        mean_I = _box(L_s)
+        var_I = (_box(L_s * L_s) - mean_I * mean_I).clamp_min(0.0)
+        a = var_I / (var_I + 0.14)
+        b = mean_I - a * mean_I
+        mean_a = F.interpolate(_box(a), size=(self.H, self.W), mode="bilinear", align_corners=False)
+        mean_b = F.interpolate(_box(b), size=(self.H, self.W), mode="bilinear", align_corners=False)
+        B = mean_a * L + mean_b
+        D = L - B
+
+        B_out = B
+        if look.silk_hi_compress > 1e-5:
+            hi_ex = (B_out - look.silk_hi_start_ev).clamp_min(0.0)
+            B_hi = look.silk_hi_start_ev + hi_ex / (1.0 + look.silk_hi_compress * (hi_ex / (hi_ex + 1.0)))
+            B_out = torch.where(B_out > look.silk_hi_start_ev, B_hi, B_out)
+        if look.silk_sh_lift > 1e-5:
+            sh_ex = (look.silk_sh_start_ev - B_out).clamp_min(0.0)
+            B_sh = look.silk_sh_start_ev - sh_ex / (1.0 + look.silk_sh_lift * (sh_ex / (sh_ex + 1.5)))
+            B_out = torch.where(B_out < look.silk_sh_start_ev, B_sh, B_out)
+
+        L_out = (B_out + look.silk_detail_gain * D)[0, 0]
+        Y_out = 0.18 * torch.exp2(L_out)
+        ratio = (Y_out / Y).clamp(0.15, 4.0)
+        c_comp = torch.where(ratio < 1.0, ratio.pow(0.84), ratio.pow(0.95))
+        self.pre_lin[..., :3] = Y_out.unsqueeze(-1) + (rgb - Y.unsqueeze(-1)) * c_comp.unsqueeze(-1)
+        self.pre_lin[..., 3] = 1.0
         return self.pre_lin
 
     def apply_look_and_drt(

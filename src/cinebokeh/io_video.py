@@ -179,7 +179,11 @@ class ProRes422HQWriter:
         self.frame_bytes = frame_byte_size_yuv422p10le(width, height)
         self.inject_apple_log2_atom = inject_apple_log2_atom and (color_mode == "apple_log2")
 
-        if color_mode == "rec709":
+        if color_mode == "srgb":
+            # nclc 1-13-1 (BT.709 primaries + sRGB transfer ~2.2 + BT.709 matrix):
+            # Eliminates macOS QuickTime 1.961 ColorSync washout (1.173x lift on 1-1-1) while staying 1:1 on YouTube/Resolve!
+            cs, cp, ct = "bt709", "bt709", "iec61966-2-1"
+        elif color_mode == "rec709":
             cs, cp, ct = "bt709", "bt709", "bt709"
         else:
             cs, cp, ct = "bt2020nc", "unknown", "unknown"

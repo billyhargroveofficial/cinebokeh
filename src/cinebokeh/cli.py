@@ -525,7 +525,8 @@ def cmd_look_frame(args: argparse.Namespace) -> None:
         t0 = time.perf_counter()
         lin_cal = grade.apply_pre_exposure_wb(lin_raw, alpha_4k, look, cal)
         lin_bk = engine.process_linear_frame(lin_cal, inv_depth_m, alpha, bokeh_preset, frame_index=0)
-        lin_opt = optics.apply_bloom_halation_mtf(lin_bk, look)
+        lin_silk = grade.apply_base_detail_silk(lin_bk, look)
+        lin_opt = optics.apply_bloom_halation_mtf(lin_silk, look)
         disp = grade.apply_look_and_drt(lin_opt, look, cal, output_mode=0)
         disp = optics.apply_silver_halide_grain(disp, look, frame_index=0)
         torch.cuda.synchronize()
@@ -645,7 +646,8 @@ def cmd_cinema(args: argparse.Namespace) -> None:
 
         lin_cal = grade.apply_pre_exposure_wb(lin_clean, alpha_4k, look, cal)
         lin_bk = engine.process_linear_frame(lin_cal, inv_depth_m, alpha, bokeh_preset, frame_index=fidx)
-        lin_opt = optics.apply_bloom_halation_mtf(lin_bk, look)
+        lin_silk = grade.apply_base_detail_silk(lin_bk, look)
+        lin_opt = optics.apply_bloom_halation_mtf(lin_silk, look)
         if lut_gpu is not None:
             disp = lut_gpu.apply(lin_opt, shaper=args.lut_shaper, out_gamma_adjust=2.4 / 2.2)
         else:
@@ -675,7 +677,7 @@ def cmd_cinema(args: argparse.Namespace) -> None:
     with (
         YUV422P10Reader(args.input, W, H, fps=meta.fps, start_sec=args.start, num_frames=args.frames) as rdr,
         ProRes422HQWriter(
-            args.out, W, H, fps=meta.fps, timecode=tc, encoder=args.encoder, color_mode="rec709"
+            args.out, W, H, fps=meta.fps, timecode=tc, encoder=args.encoder, color_mode="srgb"
         ) as wrt,
     ):
         if denoiser is None:
