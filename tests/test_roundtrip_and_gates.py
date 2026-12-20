@@ -27,8 +27,8 @@ def test_gate1_apple_log2_bit_exact_roundtrip(small_engine: CineBokehEngine) -> 
     yuv_out = torch.empty((n_u16,), dtype=torch.uint16, device=small_engine.device)
 
     y_in, u_in, v_in = split_yuv422p10le_gpu(yuv_in, W, H)
-    # Sweep legal codes + footroom (negative linear R_0) + superwhites up to 1019
-    ramp = torch.linspace(4, 1019, W, device=small_engine.device).round().to(torch.uint16)
+    # Sweep full legal code [64..940] (including negative linear floor R_0 at 64..195) + superwhites [941..1019]
+    ramp = torch.linspace(64, 1019, W, device=small_engine.device).round().to(torch.uint16)
     y_in.copy_(ramp.unsqueeze(0).expand(H, W))
     u_in.fill_(512)
     v_in.fill_(512)

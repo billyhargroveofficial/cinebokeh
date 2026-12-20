@@ -31,7 +31,8 @@ pip install --no-deps git+https://github.com/apple-aiml-research/ml-depth-pro-2.
 
 # MatAnyone-E (hair-safe streaming foreground matting, pure Python — zero MSVC)
 pip install hydra-core omegaconf tqdm requests
-pip install --no-deps git+https://github.com/Shuyun-Wang/MatAnyone-E.git
+git clone https://github.com/Shuyun-Wang/MatAnyone-E.git
+# Add MatAnyone-E to site-packages via a .pth file (avoids upstream hatchling duplicate force-include bug)
 ```
 
 ## Quickstart
